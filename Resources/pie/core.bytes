@@ -7720,8 +7720,8 @@ var _PieAgent = (() => {
     return { kind: "omit" };
   }
   function resolveThinkingSelection(model, requestedInput, options) {
-    const requested = isThinkingSelectionLevel(requestedInput) ? requestedInput : "off";
     const cap = getModelThinkingCapabilities(model);
+    const requested = isThinkingSelectionLevel(requestedInput) ? requestedInput : cap.defaultLevel ?? "off";
     if (model && isForcedNoneEffort(model)) {
       return {
         requested,
@@ -24846,6 +24846,8 @@ ${summary2}`;
         }
         if (!result?.aborted && runAfterAgentEndHook) {
           await params.handleAgentEndHook(params.agent.state.messages.slice());
+        } else if (result?.aborted && !cancelOnAbort && runAfterAgentEndHook) {
+          params.scheduleQueuedTurn?.();
         }
       }
       return result;
@@ -25218,6 +25220,9 @@ ${summary2}`;
             await this.continue();
           },
           handleAgentEndHook: (messages) => this.handleAgentEndHook(messages),
+          scheduleQueuedTurn: () => {
+            if (this.queue.length > 0) this.queueDispatcher.schedule();
+          },
           emitSettled: options?.emitSettled,
           runAfterAgentEndHook: options?.runAfterAgentEndHook,
           cancelOnAbort: options?.cancelOnAbort
@@ -50732,10 +50737,11 @@ ${optionLines.join("\n")}`);
     pruneOldRuns() {
       if (!this.writer?.listSubdirs || !this.writer.deleteDir || !this.writer.hasMarkerFile || !this.baseDir || !this.targetDir) return;
       try {
-        const owned = this.writer.listSubdirs(this.baseDir).filter((p) => basenameOf(p).startsWith("run-") && this.writer.hasMarkerFile(p, OWNERSHIP_MARKER_FILE)).sort((a, b) => basenameOf(a).localeCompare(basenameOf(b)));
-        while (owned.length > this.maxRetainedRuns) {
-          const oldest = owned.shift();
-          if (oldest && oldest !== this.targetDir) {
+        const others = this.writer.listSubdirs(this.baseDir).filter((p) => p !== this.targetDir && basenameOf(p).startsWith("run-") && this.writer.hasMarkerFile(p, OWNERSHIP_MARKER_FILE)).sort((a, b) => basenameOf(a).localeCompare(basenameOf(b)));
+        const maxOthers = Math.max(0, this.maxRetainedRuns - 1);
+        while (others.length > maxOthers) {
+          const oldest = others.shift();
+          if (oldest) {
             this.writer.deleteDir(oldest);
           }
         }
@@ -54465,6 +54471,32 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
     if (mode === "off") return { ...model, webSearch: void 0 };
     return model;
   }
+  function cloneThinkingCapability(value) {
+    if (!value) return void 0;
+    return {
+      mode: value.mode,
+      ...value.supportedLevels ? { supportedLevels: [...value.supportedLevels] } : {},
+      ...value.defaultLevel !== void 0 ? { defaultLevel: value.defaultLevel } : {},
+      ...value.disableWire !== void 0 ? { disableWire: value.disableWire } : {},
+      ...value.effortMap ? { effortMap: { ...value.effortMap } } : {},
+      ...value.budgets ? { budgets: { ...value.budgets } } : {},
+      ...value.minBudgetTokens !== void 0 ? { minBudgetTokens: value.minBudgetTokens } : {},
+      ...value.maxBudgetTokens !== void 0 ? { maxBudgetTokens: value.maxBudgetTokens } : {},
+      ...value.outputAllowance ? { outputAllowance: { ...value.outputAllowance } } : {}
+    };
+  }
+  function resolveModelThinkingCapability(profileThinking, modelThinking) {
+    if (!profileThinking) return cloneThinkingCapability(modelThinking);
+    if (!modelThinking) return cloneThinkingCapability(profileThinking);
+    if (modelThinking.mode !== profileThinking.mode) return cloneThinkingCapability(modelThinking);
+    return cloneThinkingCapability({
+      ...profileThinking,
+      ...modelThinking,
+      ...profileThinking.effortMap || modelThinking.effortMap ? { effortMap: { ...profileThinking.effortMap, ...modelThinking.effortMap } } : {},
+      ...profileThinking.budgets || modelThinking.budgets ? { budgets: { ...profileThinking.budgets, ...modelThinking.budgets } } : {},
+      ...profileThinking.outputAllowance || modelThinking.outputAllowance ? { outputAllowance: { ...profileThinking.outputAllowance, ...modelThinking.outputAllowance } } : {}
+    });
+  }
   function resolveConfiguredModel(bridge2, provider, modelId, options = {}) {
     if (!provider || !modelId) return null;
     const profiles = getEndpointProfiles(bridge2);
@@ -54479,6 +54511,7 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
       bridge2.log("warn", `[pie/index] ${error instanceof Error ? error.message : String(error)}`);
       return null;
     }
+    const resolvedThinking = resolveModelThinkingCapability(profile.thinking, modelDef.thinking);
     const resolvedModel = {
       id: modelDef.id,
       name: modelDef.name || modelDef.id,
@@ -54487,6 +54520,7 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
       provider,
       baseUrl: route.baseUrl,
       reasoning: modelDef.reasoning ?? false,
+      ...resolvedThinking ? { thinking: resolvedThinking } : {},
       input: modelDef.input || ["text"],
       cost: modelDef.cost || { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: modelDef.contextWindow || 128e3,

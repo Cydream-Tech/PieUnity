@@ -30,9 +30,15 @@ namespace Pie.Editor
 
         public void OnPreprocessBuild(BuildReport report)
         {
-            var target = NamedBuildTarget.FromBuildTargetGroup(report.summary.platformGroup);
+            var isServer = PiePuerTSBindingGenerator.IsDedicatedServerSubtarget(report.summary.platformGroup, report.summary.subtarget);
+            var target = isServer
+                ? NamedBuildTarget.Server
+                : NamedBuildTarget.FromBuildTargetGroup(report.summary.platformGroup);
             if (PlayerSettings.GetScriptingBackend(target) != ScriptingImplementation.IL2CPP)
                 return;
+
+            if (isServer)
+                throw new BuildFailedException("[Pie] Standalone Dedicated Server IL2CPP builds are unsupported for PuerTS xIl2cpp bindings. Switch to Standalone Player or Android, or use Mono for Dedicated Server.");
 
             if (!PiePuerTSBindingGenerator.IsSupportedTargetGroup(report.summary.platformGroup)
                 || report.summary.platform != EditorUserBuildSettings.activeBuildTarget)

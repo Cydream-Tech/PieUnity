@@ -43,6 +43,9 @@ namespace Pie.Editor
         internal static bool IsSupportedTargetGroup(BuildTargetGroup group) =>
             group == BuildTargetGroup.Standalone || group == BuildTargetGroup.Android;
 
+        internal static bool IsDedicatedServerSubtarget(BuildTargetGroup group, int subtarget) =>
+            group == BuildTargetGroup.Standalone && subtarget == (int)StandaloneBuildSubtarget.Server;
+
         internal static NamedBuildTarget ActiveNamedBuildTarget =>
             NamedBuildTarget.FromBuildTargetGroup(BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget));
 
@@ -466,6 +469,8 @@ namespace Pie.Editor
         public static void EnsureSupportedPolicy()
         {
             var activeGroup = BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget);
+            if (activeGroup == BuildTargetGroup.Standalone && EditorUserBuildSettings.standaloneBuildSubtarget == StandaloneBuildSubtarget.Server)
+                throw new InvalidOperationException("[Pie] Standalone Dedicated Server builds are unsupported for xIl2cpp binding generation. Switch to Standalone Player or Android before generating.");
             if (!IsSupportedTargetGroup(activeGroup) || EditorUserBuildSettings.selectedBuildTargetGroup != activeGroup)
                 throw new InvalidOperationException("[Pie] xIl2cpp generation requires a matching active/selected Standalone or Android target. Switch -buildTarget and let Unity compile before generating. iOS/WebGL/consoles are unsupported; no reflection fallback is guaranteed.");
             foreach (var assembly in CompilationPipeline.GetAssemblies(AssembliesType.Editor))
