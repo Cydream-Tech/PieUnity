@@ -46,9 +46,10 @@ namespace Pie.Editor
                 return;
             }
 
-            // Strict CI must not mutate outputs or defines before the build gate.
-            // Explicit GenerateAllBatch remains available in strict mode.
-            if (PiePuerTSBindingGenerator.IsStrict() || !PiePuerTSBindingGenerator.IsAutoGenerateEnabled())
+            // Strict CI and read-only freshness diagnostics must not mutate outputs or
+            // defines before inspection / build gate. Explicit GenerateAllBatch remains
+            // available in strict mode.
+            if (PiePuerTSBindingGenerator.IsStrict() || IsReadOnlyBatchMethod() || !PiePuerTSBindingGenerator.IsAutoGenerateEnabled())
                 return;
 
             try
@@ -64,14 +65,27 @@ namespace Pie.Editor
                     // One-time define heal for hosts that carry a stale
                     // PUERTS_DISABLE_IL2CPP_OPTIMIZATION from before generated
                     // bindings existed (dogfood saga-era finding).
-                    PiePuerTSBindingGenerator.ApplyDefineRule(
-                        NamedBuildTarget.FromBuildTargetGroup(EditorUserBuildSettings.selectedBuildTargetGroup));
+                    PiePuerTSBindingGenerator.ApplyDefineRule(PiePuerTSBindingGenerator.ActiveNamedBuildTarget);
                 }
             }
             catch (System.Exception ex)
             {
                 Debug.LogWarning("[Pie] PuerTS binding auto-generation failed (non-fatal; generate manually via Tools/Pie/PuerTS Bindings): " + ex.Message);
             }
+        }
+
+        private static bool IsReadOnlyBatchMethod()
+        {
+            var args = System.Environment.GetCommandLineArgs();
+            for (int i = 0; i + 1 < args.Length; i++)
+            {
+                if (string.Equals(args[i], "-executeMethod", System.StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(args[i + 1], "Pie.Editor.PiePuerTSBindingGenerator.CheckFreshnessBatch", System.StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

@@ -224,6 +224,10 @@ namespace Pie.Unity.Capabilities
                     FileStream claim;
                     try { claim = new FileStream(reservation, FileMode.CreateNew, FileAccess.Write, FileShare.None); }
                     catch (IOException) when (File.Exists(reservation) || File.Exists(path)) { continue; }
+                    // Windows may classify an unopenable/delete-pending sidecar
+                    // as access denied. Skip only a provably occupied final image;
+                    // absent that proof, propagate genuine reservation/ACL errors.
+                    catch (UnauthorizedAccessException) when (File.Exists(path)) { continue; }
                     // Other IO failures (disk full, unavailable storage) fail
                     // immediately instead of spinning through 1024 candidates.
                     try

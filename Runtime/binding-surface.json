@@ -75,17 +75,22 @@
     {
       "name": "Pie.GameUse.PieRuntimeOptions",
       "assembly": "Pie.Runtime",
-      "usedBy": "game_use_run runInBackground knob (unattended episodes)"
+      "usedBy": "game_use_run background setting and process-local SetGameUseAllowed admission policy"
     },
     {
       "name": "Pie.GameUse.PieGameWatch",
       "assembly": "Pie.Runtime",
-      "usedBy": "game-use detectors: log errors and frame time during episodes (Collect/Reset)"
+      "usedBy": "optional episode detectors: Reset during owned input starts monitoring; Collect is read-only"
     },
     {
       "name": "Pie.GameUse.PieInputHands",
       "assembly": "Pie.Runtime",
       "usedBy": "game-use input synthesis: Press/Hold/Release/ReleaseAll/SetAxis/HeldKeys/SetEpisodeActive (Input System state events)"
+    },
+    {
+      "name": "Pie.GameUse.PieVisualCapture",
+      "assembly": "Pie.Runtime",
+      "usedBy": "game-use v2 on-demand low-res async visual capture: BeginSmallFrameCapture/BeginGameViewSmallFrameCapture/PollSmallFrameJson/CancelCapture"
     }
   ],
   "optionalProbes": [

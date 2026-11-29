@@ -104,8 +104,8 @@ For zero-registration runtime work, prefer `ctx.runtime` path inspection and cal
 
 ```js
 export async function run(ctx, args) {
-  const members = ctx.runtime.members("IJsEnvironment.Environment");
-  const result = await ctx.runtime.call("IJsEnvironment.Environment.ReloadAllMods", []);
+  const members = ctx.runtime.members("CS.IJsEnvironment.Environment");
+  const result = await ctx.runtime.call("CS.IJsEnvironment.Environment.ReloadAllMods", []);
   return { members, result };
 }
 ```
@@ -118,6 +118,18 @@ export async function run(ctx, args) {
   return result;
 }
 ```
+
+## Play Mode Game View Movie
+
+For a short movie of the actual Game View, first inspect `manifest --namespace unity.capture`, enter unpaused Play Mode, and keep the Game View rendering, then use the single `unity_game_view_movie` operation. `start` is nonblocking. Retain its `recordingId`: both `status` and `stop` require that exact id. Frames are pumped only after `WaitForEndOfFrame`; poll `status` until `completed`, or use `stop` to finalize early. The output is a silent H.264 MP4 under the project's owned `Library/Pie/Captures` directory. It contains the vertically correct Game View including screen-space UI/overlays; it never substitutes an individual camera render or desktop/window recording.
+
+```bash
+node <script> tool --project "/abs/path/to/project" --tool unity_game_view_movie --data '{"action":"start","durationSeconds":5,"frameRate":15,"maxWidth":1280}'
+node <script> tool --project "/abs/path/to/project" --tool unity_game_view_movie --data '{"action":"status","recordingId":"<id>"}'
+node <script> tool --project "/abs/path/to/project" --tool unity_game_view_movie --data '{"action":"stop","recordingId":"<id>"}'
+```
+
+Bounds are 0.25–15 seconds, 1–30 fps, and 64–1920 requested maximum width. Output preserves the source aspect ratio without upscaling and fits inside the requested `maxWidth` × 1920 maximum height; codec dimensions are even (for example, a 1080×2400 Game View with the default `maxWidth: 1280` records at 864×1920). Only one recording may run at once. `outputPath` is deliberately empty while recording and on every failure (including zero-frame/empty output), and becomes non-empty only after successful encoder finalization. Treat `framesEncoded`, `encodedDurationSeconds`, `wallDurationSeconds`, `fileBytes`, and terminal `error` as authoritative; a busy Editor may encode fewer frames than requested. `hasAudio` is always false. Capture fails and deletes partial output if Play Mode pauses/exits, capture/encoding fails, the watchdog expires, the domain reloads, or the Editor quits.
 
 ## Raw Tool / RPC
 

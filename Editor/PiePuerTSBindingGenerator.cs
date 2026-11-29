@@ -31,7 +31,7 @@ namespace Pie.Editor
     ///   batch  -executeMethod Pie.Editor.PiePuerTSBindingGenerator.GenerateAllBatch
     ///   code   PiePuerTSBindingGenerator.GenerateAll()
     /// </summary>
-    public static class PiePuerTSBindingGenerator
+    public static partial class PiePuerTSBindingGenerator
     {
         public const string DisableOptimizationDefine = "PUERTS_DISABLE_IL2CPP_OPTIMIZATION";
         public const string StampFileName = "pie-puerts-stamp.json";
@@ -39,6 +39,12 @@ namespace Pie.Editor
 
         private const string PipelineSchema = "pie-xil2cpp-fullwrapper-v2";
         private static bool _requiresCompilation;
+
+        internal static bool IsSupportedTargetGroup(BuildTargetGroup group) =>
+            group == BuildTargetGroup.Standalone || group == BuildTargetGroup.Android;
+
+        internal static NamedBuildTarget ActiveNamedBuildTarget =>
+            NamedBuildTarget.FromBuildTargetGroup(BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget));
 
         [Serializable]
         private class OutputHash
@@ -59,6 +65,12 @@ namespace Pie.Editor
             public OutputHash[] outputs;
         }
 
+        [Serializable]
+        private sealed class StampWithDiagnostics : Stamp
+        {
+            public FingerprintDiagnostics diagnostics;
+        }
+
         // ── generation ──────────────────────────────────────────────────
 
         /// <summary>
@@ -68,31 +80,105 @@ namespace Pie.Editor
         /// </summary>
         public static void GenerateAll()
         {
+            EnsureEditorReady();
             EnsureSupportedPolicy();
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            var fingerprint = ComputeFingerprint();
-            PuertsIl2cpp.Editor.Generator.UnityMenu.GenV2();
-            WriteStamp(fingerprint, "fullwrapper");
-            _requiresCompilation |= ApplyDefineRule(NamedBuildTarget.Standalone);
-            AssetDatabase.Refresh();
-            Debug.Log($"[Pie] PuerTS bindings generated ({sw.ElapsedMilliseconds} ms, fingerprint {fingerprint.Substring(0, 8)}).");
+            var snapshot = CaptureFingerprint();
+            var fingerprint = snapshot.fingerprint;
+            var managedBefore = CaptureManagedOutputs();
+            Exception generationError = null;
+            try
+            {
+                PuertsIl2cpp.Editor.Generator.UnityMenu.GenV2();
+                WriteStamp(snapshot, "fullwrapper");
+                ApplyDefineRule(ActiveNamedBuildTarget);
+            }
+            catch (Exception ex)
+            {
+                generationError = ex;
+                throw;
+            }
+            finally
+            {
+                // Record managed changes before Refresh queues compilation;
+                // preserve the primary error if either cleanup operation fails.
+                var cleanupErrors = new List<Exception>();
+                try
+                {
+                    if (ManagedOutputsChanged(managedBefore, CaptureManagedOutputs()))
+                        MarkCompilationRequired("generated-csharp-changed");
+                }
+                catch (Exception ex)
+                {
+                    MarkCompilationRequired("managed-capture-error");
+                    cleanupErrors.Add(ex);
+                }
+                try { AssetDatabase.Refresh(); }
+                catch (Exception ex)
+                {
+                    MarkCompilationRequired("refresh-error");
+                    cleanupErrors.Add(ex);
+                }
+                if (cleanupErrors.Count != 0)
+                {
+                    if (generationError != null) cleanupErrors.Insert(0, generationError);
+                    throw new AggregateException("PuerTS generation/cleanup failed.", cleanupErrors);
+                }
+            }
+            Debug.Log($"[Pie] PuerTS bindings generated ({sw.ElapsedMilliseconds} ms, fingerprint {fingerprint}).");
         }
 
-        /// <summary>Batch entry: generation failures exit non-zero.</summary>
+        private sealed class PreparationNotReadyException : InvalidOperationException
+        {
+            public PreparationNotReadyException(string reason) : base(reason) { }
+        }
+
+        private static void EnsureEditorReady()
+        {
+            if (_requiresCompilation)
+                throw new PreparationNotReadyException("Generated scripts or defines changed in this domain; reopen Unity and complete compilation before preparing again.");
+            if (EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling || EditorApplication.isUpdating)
+                throw new PreparationNotReadyException("Exit Play mode and complete script compilation/asset import before preparing bindings.");
+        }
+
+        private static void ExitBatchNotReady(string reason)
+        {
+            Debug.LogWarning("PIE-PUERTS-GEN-NOT-READY: " + reason
+                + " Reopen the same workspace, allow compilation, and retry GenerateAllBatch with the same -buildTarget and final build settings; do not build yet.");
+            LogFreshness(GetFreshnessStatus(), "batch-not-ready");
+            EditorApplication.Exit(2);
+        }
+
+        /// <summary>
+        /// Prepare or verify a compiled binding set. Exit 2 requires a fresh
+        /// compiled process; exit 0 never regenerates an already-fresh set.
+        /// </summary>
         public static void GenerateAllBatch()
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                GenerateAll();
-                if (_requiresCompilation || EditorApplication.isCompiling || IsStale())
+                EnsureEditorReady();
+                EnsureSupportedPolicy();
+                var initial = GetFreshnessStatus();
+                if (initial.stale)
                 {
-                    Debug.LogWarning("PIE-PUERTS-GEN-NOT-READY: scripts/defines changed. Reopen Unity, allow compilation, and retry GenerateAllBatch with the same -buildTarget; do not build yet.");
-                    EditorApplication.Exit(2);
+                    LogFreshness(initial, "batch-initial");
+                    GenerateAll();
+                }
+                else
+                    ApplyDefineRule(ActiveNamedBuildTarget);
+                if (_requiresCompilation || EditorApplication.isCompiling || EditorApplication.isUpdating || IsStale())
+                {
+                    ExitBatchNotReady("Bindings still require compilation or their inputs changed during preparation.");
                     return;
                 }
                 Debug.Log($"PIE-PUERTS-GEN-OK ms={sw.ElapsedMilliseconds}");
                 EditorApplication.Exit(0);
+            }
+            catch (PreparationNotReadyException ex)
+            {
+                ExitBatchNotReady(ex.Message);
             }
             catch (Exception ex)
             {
@@ -117,14 +203,7 @@ namespace Pie.Editor
         [MenuItem("Tools/Pie/PuerTS Bindings/Show Status")]
         private static void ShowStatusMenu()
         {
-            var outputDir = GetOutputDirectory();
-            Debug.Log("[Pie] PuerTS bindings status:\n"
-                + $"  output dir: {outputDir}\n"
-                + $"  register info present: {HasGeneratedBindings()}\n"
-                + $"  stamp present: {File.Exists(GetStampPath())}\n"
-                + $"  stale: {IsStale()}\n"
-                + $"  auto-generate: {IsAutoGenerateEnabled()}\n"
-                + $"  fingerprint: {ComputeFingerprint().Substring(0, 8)}");
+            LogFreshness(GetFreshnessStatus(), "status-menu");
         }
 
         // ── freshness ───────────────────────────────────────────────────
@@ -136,27 +215,15 @@ namespace Pie.Editor
         /// </summary>
         public static bool IsStale()
         {
-            if (_requiresCompilation || !HasGeneratedBindings())
-                return true;
-            var stampPath = GetStampPath();
-            if (!File.Exists(stampPath))
-                return true;
-            try
-            {
-                var stamp = JsonUtility.FromJson<Stamp>(File.ReadAllText(stampPath));
-                return stamp == null || stamp.schema != PipelineSchema
-                    || !ValidateOutputs(stamp.outputs)
-                    || !string.Equals(stamp.fingerprint, ComputeFingerprint(), StringComparison.Ordinal);
-            }
-            catch
-            {
-                return true;
-            }
+            var status = GetFreshnessStatus();
+            if (status.stale) LogFreshness(status, "is-stale");
+            return status.stale;
         }
 
-        public static bool HasGeneratedBindings()
+        public static bool HasGeneratedBindings() => HasGeneratedBindings(GetOutputDirectory());
+
+        private static bool HasGeneratedBindings(string outputDirectory)
         {
-            var outputDirectory = GetOutputDirectory();
             foreach (var path in RequiredOutputs)
             {
                 var file = Path.Combine(outputDirectory, path);
@@ -183,7 +250,9 @@ namespace Pie.Editor
         /// excluded to avoid feedback loops. A define transition requires a new
         /// compiled editor session before output can be considered ready.
         /// </summary>
-        public static string ComputeFingerprint()
+        public static string ComputeFingerprint() => CaptureFingerprint().fingerprint;
+
+        private static FingerprintSnapshot CaptureFingerprint()
         {
             var tags = Puerts.Configure.GetConfigureByTags(new List<string> { "Puerts.BindingAttribute" });
             var names = new List<string>();
@@ -208,31 +277,30 @@ namespace Pie.Editor
             var disableDefinePresent = ContainsDefine(
                 PlayerSettings.GetScriptingDefineSymbols(activeTarget) ?? "", DisableOptimizationDefine);
             var inputs = CollectInputHashes();
+            var playerDefines = PlayerSettings.GetScriptingDefineSymbols(activeTarget);
             var raw = string.Join("\n", names)
                 + "\nschema:" + PipelineSchema
                 + "\ntarget:" + EditorUserBuildSettings.activeBuildTarget
                 + "\nselectedGroup:" + EditorUserBuildSettings.selectedBuildTargetGroup
-                + "\ndefines:" + PlayerSettings.GetScriptingDefineSymbols(activeTarget)
+                + "\ndefines:" + playerDefines
                 + "\ninputs:" + string.Join("\n", inputs)
                 + "\npuerts:" + puertsVersion
                 + "\nunity:" + Application.unityVersion
                 + "\nmode:fullwrapper"
                 + "\ndisableOptimizationDefine:" + (disableDefinePresent ? "true" : "false");
-            using (var sha = SHA256.Create())
-            {
-                var hash = sha.ComputeHash(Encoding.UTF8.GetBytes(raw));
-                var sb = new StringBuilder(hash.Length * 2);
-                foreach (var b in hash)
-                    sb.Append(b.ToString("x2"));
-                return sb.ToString();
-            }
+            var fingerprint = HashText(raw);
+            var snapshot = new FingerprintSnapshot { fingerprint = fingerprint };
+            try { snapshot.diagnostics = CaptureInputDiagnostics(fingerprint, names, inputs, playerDefines, puertsVersion, disableDefinePresent); }
+            catch { /* Optional explanations must not change the authoritative fingerprint. */ }
+            return snapshot;
         }
 
-        private static void WriteStamp(string fingerprint, string mode)
+        private static void WriteStamp(FingerprintSnapshot snapshot, string mode)
         {
-            var stamp = new Stamp
+            var stamp = new StampWithDiagnostics
             {
-                fingerprint = fingerprint,
+                fingerprint = snapshot.fingerprint,
+                diagnostics = snapshot.diagnostics,
                 unityVersion = Application.unityVersion,
                 puertsVersion = "",
                 mode = mode,
@@ -274,17 +342,43 @@ namespace Pie.Editor
                 return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
         }
 
+        private static Dictionary<string, string> CaptureManagedOutputs()
+        {
+            var result = new Dictionary<string, string>(StringComparer.Ordinal);
+            var root = Path.GetFullPath(GetOutputDirectory()).TrimEnd(Path.DirectorySeparatorChar);
+            if (!Directory.Exists(root))
+                return result;
+            foreach (var file in Directory.GetFiles(root, "*", SearchOption.AllDirectories))
+                if (file.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+                    result.Add(file.Substring(root.Length + 1).Replace('\\', '/'), HashFile(file));
+            return result;
+        }
+
+        private static bool ManagedOutputsChanged(Dictionary<string, string> before, Dictionary<string, string> after)
+        {
+            if (before.Count != after.Count)
+                return true;
+            foreach (var entry in before)
+            {
+                string hash;
+                if (!after.TryGetValue(entry.Key, out hash) || entry.Value != hash)
+                    return true;
+            }
+            return false;
+        }
+
         private static bool IsUnder(string path, string directory)
         {
             return Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar).StartsWith(Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar)
                 + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static OutputHash[] CaptureOutputs()
+        private static OutputHash[] CaptureOutputs(string outputDirectory = null)
         {
-            if (!HasGeneratedBindings())
+            outputDirectory = outputDirectory ?? GetOutputDirectory();
+            if (!HasGeneratedBindings(outputDirectory))
                 throw new InvalidOperationException("GenV2 did not produce the required managed/link/native outputs. Check the PuerTS version and output configuration.");
-            var root = Path.GetFullPath(GetOutputDirectory()).TrimEnd(Path.DirectorySeparatorChar);
+            var root = Path.GetFullPath(outputDirectory).TrimEnd(Path.DirectorySeparatorChar);
             var files = Directory.GetFiles(root, "*", SearchOption.AllDirectories);
             Array.Sort(files, StringComparer.Ordinal);
             var outputs = new List<OutputHash>();
@@ -296,17 +390,6 @@ namespace Pie.Editor
                 outputs.Add(new OutputHash { path = file.Substring(root.Length + 1).Replace('\\', '/'), hash = HashFile(file) });
             }
             return outputs.ToArray();
-        }
-
-        private static bool ValidateOutputs(OutputHash[] recorded)
-        {
-            if (recorded == null) return false;
-            var actual = CaptureOutputs();
-            if (recorded.Length != actual.Length) return false;
-            for (var i = 0; i < actual.Length; i++)
-                if (recorded[i] == null || recorded[i].path != actual[i].path || recorded[i].hash != actual[i].hash)
-                    return false;
-            return true;
         }
 
         private static string ResolveInputPath(string path)
@@ -382,14 +465,14 @@ namespace Pie.Editor
 
         public static void EnsureSupportedPolicy()
         {
-            if (BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget) != BuildTargetGroup.Standalone
-                || EditorUserBuildSettings.selectedBuildTargetGroup != BuildTargetGroup.Standalone)
-                throw new InvalidOperationException("[Pie] xIl2cpp generation supports Standalone only. Switch to a Standalone -buildTarget and let Unity compile before generating. iOS/WebGL/consoles are unsupported; no reflection fallback is guaranteed.");
+            var activeGroup = BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget);
+            if (!IsSupportedTargetGroup(activeGroup) || EditorUserBuildSettings.selectedBuildTargetGroup != activeGroup)
+                throw new InvalidOperationException("[Pie] xIl2cpp generation requires a matching active/selected Standalone or Android target. Switch -buildTarget and let Unity compile before generating. iOS/WebGL/consoles are unsupported; no reflection fallback is guaranteed.");
             foreach (var assembly in CompilationPipeline.GetAssemblies(AssembliesType.Editor))
                 foreach (var define in assembly.defines)
                     if (define == "CPP_OUTPUT_TO_NATIVE_SRC" || define == "PUERTS_CPP_OUTPUT_TO_UPM")
                         throw new InvalidOperationException("[Pie] External native output is unsupported. Remove CPP_OUTPUT_TO_NATIVE_SRC / PUERTS_CPP_OUTPUT_TO_UPM and recompile before generation.");
-            var defines = PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.Standalone) ?? "";
+            var defines = PlayerSettings.GetScriptingDefineSymbols(ActiveNamedBuildTarget) ?? "";
             if (ContainsDefine(defines, "CPP_OUTPUT_TO_NATIVE_SRC") || ContainsDefine(defines, "PUERTS_CPP_OUTPUT_TO_UPM"))
                 throw new InvalidOperationException("[Pie] Remove external native-output defines and recompile before generation.");
             if (!IsUnder(GetOutputDirectory(), Application.dataPath))
@@ -405,8 +488,8 @@ namespace Pie.Editor
         public static bool ApplyDefineRule(NamedBuildTarget target)
         {
             EnsureSupportedPolicy();
-            if (target != NamedBuildTarget.Standalone)
-                throw new InvalidOperationException("[Pie] Define management supports Standalone only.");
+            if (target != ActiveNamedBuildTarget)
+                throw new InvalidOperationException("[Pie] Define management requires the active Standalone or Android target; refusing to modify another target's defines.");
             var generatedPresent = HasGeneratedBindings();
             var defines = PlayerSettings.GetScriptingDefineSymbols(target) ?? "";
             var hasDefine = ContainsDefine(defines, DisableOptimizationDefine);
@@ -415,6 +498,7 @@ namespace Pie.Editor
             {
                 PlayerSettings.SetScriptingDefineSymbols(target,
                     RemoveDefine(defines, DisableOptimizationDefine));
+                MarkCompilationRequired("define-removed");
                 Debug.Log($"[Pie] Removed {DisableOptimizationDefine} for {target}: generated bindings exist, xIl2cpp optimization stays enabled.");
                 return true;
             }
@@ -422,6 +506,7 @@ namespace Pie.Editor
             {
                 PlayerSettings.SetScriptingDefineSymbols(target,
                     string.IsNullOrEmpty(defines) ? DisableOptimizationDefine : defines + ";" + DisableOptimizationDefine);
+                MarkCompilationRequired("define-added");
                 Debug.Log($"[Pie] Added {DisableOptimizationDefine} for {target}: no generated bindings, using explicit reflection fallback.");
                 return true;
             }

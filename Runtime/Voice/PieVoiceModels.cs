@@ -44,12 +44,13 @@ namespace Pie
         UploadFailed,
         InvalidResponse,
         InternalError,
+        MissingApiBaseUrl,
     }
 
     [Serializable]
     public class PieVoiceOptions
     {
-        public string ApiBaseUrl = "https://token.magicshell.ai";
+        public string ApiBaseUrl = "";
         public string VirtualKey = "";
         public PieVoiceMode Mode = PieVoiceMode.Structure;
         public PieVoiceContextHint ContextHint = PieVoiceContextHint.Task;

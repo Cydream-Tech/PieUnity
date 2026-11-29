@@ -18,7 +18,8 @@ namespace Pie.Editor
     ///  - otherwise: self-heal — regenerate + fix the optimization define,
     ///    then fail THIS build with a clear "re-run the build" message,
     ///    because the new/changed scripts require a recompile that aborts the
-    ///    in-flight build anyway. The next build proceeds normally.
+    ///    in-flight build anyway. Explicit batch preparation must then exit 0
+    ///    after compilation before another build is started.
     ///
     /// The gate only applies to IL2CPP builds; Mono editor/host workflows do
     /// not use the generated code path.
@@ -33,29 +34,30 @@ namespace Pie.Editor
             if (PlayerSettings.GetScriptingBackend(target) != ScriptingImplementation.IL2CPP)
                 return;
 
-            if (report.summary.platformGroup != BuildTargetGroup.Standalone
+            if (!PiePuerTSBindingGenerator.IsSupportedTargetGroup(report.summary.platformGroup)
                 || report.summary.platform != EditorUserBuildSettings.activeBuildTarget)
-                throw new BuildFailedException("[Pie] xIl2cpp builds support only the active Standalone target. Switch to the requested Standalone target, compile, explicitly generate bindings, then retry. Other platforms (including iOS) are unsupported.");
+                throw new BuildFailedException("[Pie] xIl2cpp builds require the active Standalone or Android target. Switch to the requested target, compile, explicitly generate bindings, then retry. Other platforms (including iOS/WebGL) are unsupported.");
             try { PiePuerTSBindingGenerator.EnsureSupportedPolicy(); }
             catch (System.Exception ex) { throw new BuildFailedException(ex.Message); }
 
             // Stale check first: a missing binding set must never flip the
             // define on (generated absent => add-define) moments before the
             // self-heal regeneration flips it back off.
-            var stale = PiePuerTSBindingGenerator.IsStale();
-            if (stale)
+            var freshness = PiePuerTSBindingGenerator.GetFreshnessStatus();
+            if (freshness.stale)
             {
+                PiePuerTSBindingGenerator.LogFreshness(freshness, "build-gate");
                 if (PiePuerTSBindingGenerator.IsStrict())
                 {
                     throw new BuildFailedException(
                         "[Pie] PuerTS bindings are stale or missing (PIE_PUERTS_GEN_STRICT=1). "
                         + "Regenerate with -executeMethod Pie.Editor.PiePuerTSBindingGenerator.GenerateAllBatch "
-                        + "or the Tools/Pie/PuerTS Bindings menu, commit the result, then build.");
+                        + "or the Tools/Pie/PuerTS Bindings menu, commit the result, then build. "
+                        + "Freshness reason: " + freshness.reason + "; see PIE-PUERTS-STATUS for stored/live fingerprints and input differences.");
                 }
                 try
                 {
                     PiePuerTSBindingGenerator.GenerateAll();
-                    PiePuerTSBindingGenerator.ApplyDefineRule(target);
                 }
                 catch (System.Exception ex)
                 {
@@ -65,7 +67,9 @@ namespace Pie.Editor
                 }
                 throw new BuildFailedException(
                     "[Pie] PuerTS bindings were stale and have been regenerated. "
-                    + "Scripts changed, so this build cannot continue. Re-run the build — it will use the fresh bindings.");
+                    + "Scripts changed, so this build cannot continue. Re-run the build only after "
+                    + "Pie.Editor.PiePuerTSBindingGenerator.GenerateAllBatch exits 0 in the same workspace "
+                    + "with the same target and final build settings, allowing recompilation in a new Unity process on exit 2.");
             }
 
             if (PiePuerTSBindingGenerator.IsStrict()

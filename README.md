@@ -50,7 +50,7 @@ PieChat's default agent surface should use one primary tool per concept:
 
 - Files: `read_file`, `write_file`, `edit_file`, `list_dir`
 - Search: `find_files`, `grep_text`
-- Skills: prompt-indexed files consumed through `read_file`, `grep_text`, `find_files`, and `bash`
+- Skills: prompt-indexed files consumed through `read_file`, `grep_text`, `find_files`, and host tools
 - Unity project/runtime context: `unity_project_inspect`
 - Unity scene reads: `unity_scene_query`, `unity_scene_object_inspect`
 - Unity scene object edits: `unity_scene_object_edit`
@@ -162,7 +162,7 @@ PuerTS/rendering traps that can bite in the editor too:
 
 ### Static bindings and reusable mod hosting
 
-See [PUERTS-BINDINGS.md](PUERTS-BINDINGS.md) for the Standalone xIl2cpp preset,
+See [PUERTS-BINDINGS.md](PUERTS-BINDINGS.md) for the Standalone/Android xIl2cpp preset,
 install-time generation, freshness stamp and strict CI build gate. Other player
 targets are not supported by this new generation pipeline yet.
 
@@ -410,7 +410,22 @@ public class Demo : MonoBehaviour
 ```
 
 Runtime voice input is exposed as a static Begin/End API. It does not require
-adding a voice component to the scene:
+adding a voice component to the scene and carries no hardcoded vendor endpoint.
+
+Configure the voice endpoint once in `~/.pie/models.json` under top-level `"voice"`
+(or pass `ApiBaseUrl` and `VirtualKey` directly on the request):
+
+```json
+{
+  "voice": {
+    "apiBaseUrl": "https://voice.example.com",
+    "apiKeyEnv": "PIE_VOICE_API_KEY",
+    "mode": "structure",
+    "contextHint": "task",
+    "tone": "concise"
+  }
+}
+```
 
 For macOS Player builds, set **Player Settings > Other Settings > Microphone Usage
 Description** to your application's explanation of microphone use. Pie preserves
@@ -422,13 +437,9 @@ Pie.PieVoice.RequestMicrophonePermission(granted =>
 {
     if (!granted) return;
 
-    var recording = Pie.PieVoice.BeginRecording(new Pie.PieVoiceRequest
-    {
-        VirtualKey = voiceVirtualKey,
-        Mode = Pie.PieVoiceMode.Structure,
-        ContextHint = Pie.PieVoiceContextHint.Task,
-        Tone = Pie.PieVoiceTone.Concise,
-    }, result =>
+    // Reads defaults from ~/.pie/models.json ("voice") when configured.
+    var request = Pie.PieVoice.CreateRequest();
+    var recording = Pie.PieVoice.BeginRecording(request, result =>
     {
         if (result.Ok)
             Pie.PieRunner.ActiveRunner?.SendChatMessage(result.PolishedText);
@@ -491,17 +502,26 @@ Unity -batchmode -projectPath <project> -buildTarget StandaloneOSX \
   -executeMethod Pie.Editor.PiePuerTSBindingGenerator.GenerateAllBatch -quit
 ```
 
-Use the same active Standalone target for generation and the separate Player
-build. Exit 0 means ready; exit 2 requires a new Unity process to compile and
-repeat generation; exit 1 is failure. Strict CI (`PIE_PUERTS_GEN_STRICT=1`)
-never silently regenerates stale bindings. Pie manages
+Use the same active Standalone or Android target for generation and the separate Player
+build, with final player settings/defines applied before preparation. Exit 0 plus
+`PIE-PUERTS-GEN-OK` means ready; exit 2 plus `PIE-PUERTS-GEN-NOT-READY` requires a
+new Unity process on the same workspace/target to compile and repeat preparation;
+exit 1 is failure. The compiled retry verifies fresh output without regenerating
+it. New/changed/deleted generated C# requires compilation even before Unity's
+`isCompiling` flag turns true. Strict CI (`PIE_PUERTS_GEN_STRICT=1`)
+never silently regenerates stale bindings during the build. Pie manages
 `PUERTS_DISABLE_IL2CPP_OPTIMIZATION`; do not set it manually or substitute raw
 PuerTS generator commands, which do not produce Pie's validated stamp.
+Stale checks log `PIE-PUERTS-STATUS` with the actual failure branch and full stored/live
+fingerprints when evaluated. For a same-workspace retry with matching outputs, see
+[stale-retry diagnostics](PUERTS-BINDINGS.md#diagnosing-a-same-workspace-stale-retry);
+`CheckFreshnessBatch` is the non-mutating diagnostic entry, not a build or regeneration.
 
-The productized IL2CPP pipeline currently supports active Standalone targets
-(macOS validated; Windows/Linux need platform validation). iOS, WebGL and other
-non-Standalone IL2CPP targets are unsupported; do not infer support from the
-upstream PuerTS defaults. For the isolated PieSmoke player, explicitly run
+The productized IL2CPP pipeline allows active Standalone and Android targets
+(including Quest). Each target needs its own compiled bindings/stamp and native
+PuerTS/V8 plugin; a PC stamp is not an Android build certificate. Native acceptance
+is platform-specific (see the binding policy's platform table). iOS, WebGL and
+consoles remain unsupported; do not infer support from upstream PuerTS defaults. For the isolated PieSmoke player, explicitly run
 `Pie.Editor.PiePlayerSmokeBuild.PrepareSmokeBindingsBatch` before building; see
 the [Smoke workflow](PUERTS-BINDINGS.md#isolated-smoke-player).
 

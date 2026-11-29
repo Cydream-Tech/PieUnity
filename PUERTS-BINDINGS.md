@@ -24,7 +24,7 @@ ungenerated in an optimized IL2CPP player).
    and the Pie bridge types. All entries are Unity 2022.3-stable APIs; newer
    APIs must be added behind version `#if`s.
 2. **Install-time auto-generation** — after every domain reload, a freshness
-   check runs once per domain reload and regenerates when stale on Standalone. Default ON;
+   check runs once per domain reload and regenerates when stale on Standalone or Android (including Quest). Default ON;
    opt out with `PieSettings.autoGeneratePuerTSBindings`. Failures are
    warnings, never editor-blocking.
 3. **Build gate** — IL2CPP player builds verify freshness. If stale, the gate
@@ -43,7 +43,7 @@ ungenerated in an optimized IL2CPP player).
 
 ## Host workflows
 
-Manual / batch generation:
+Manual / batch preparation (the batch entry verifies an already-fresh set without regenerating it):
 
 ```
 # Editor menu
@@ -53,7 +53,8 @@ Tools/Pie/PuerTS Bindings/Show Status
 # CLI
 Unity -batchmode -projectPath <proj> -buildTarget StandaloneOSX \
   -executeMethod Pie.Editor.PiePuerTSBindingGenerator.GenerateAllBatch -quit
-# Use the appropriate Standalone -buildTarget for your player.
+# Use the appropriate Standalone target, or -buildTarget Android for Quest.
+# Generation and build must use the SAME active/selected target.
 # Exit 0: PIE-PUERTS-GEN-OK; exit 1: PIE-PUERTS-GEN-FAIL
 # Exit 2: PIE-PUERTS-GEN-NOT-READY (recompile in a new process and retry)
 ```
@@ -75,6 +76,13 @@ input hashing. Unrelated source/config edits can deliberately invalidate it.
 Custom configure code that depends on arbitrary external files, environment or
 network state must arrange explicit regeneration; such inputs are not inferred.
 
+Generation, auto-generation and the build gate share the same Standalone/Android
+policy. Define repair reads/writes only the active target; an Android generation
+cannot edit Standalone defines (or the reverse). Switching between PC and Quest
+invalidates the target-specific fingerprint: regenerate after compilation rather
+than reusing another platform's stamp. Unsupported targets and mismatched
+active/selected targets fail before generation or define writes.
+
 The stamp also contains a SHA-256 output manifest. Freshness requires the known
 GenV2 managed files, `link.xml`, native wrapper/bridge/field files, first wrapper
 shard, headers and plugin files, and an exact hash match for all non-meta files
@@ -90,6 +98,105 @@ let it compile, and run the explicit batch entry again until exit 0. Keep strict
 mode enabled during both generation and build to avoid implicit CI autoheal.
 Do not proceed to the build on exit 1 or 2.
 
+### CI handoff: prepare -> compile -> verify -> build
+
+1. Finish checkout/package synchronization and apply the **final** target, player
+   settings (including product/version/backend), and defines before preparation.
+2. Run `GenerateAllBatch` with strict mode enabled. Creating, modifying or deleting
+   any generated C# source latches a compile-required state even when
+   `EditorApplication.isCompiling` has not turned true yet. Define repairs latch
+   the same state, regardless of which caller made the repair. Busy compilation,
+   import or Play mode reports NOT-READY without running the generator.
+3. Accept only **exit 2 plus `PIE-PUERTS-GEN-NOT-READY`** as a compilation retry.
+   Close that Unity process and start a new one on the **same workspace and
+   `-buildTarget`**, allowing Unity to compile before the entry runs again. Bound
+   retries and retain each process's log; exit 1, missing markers, or exhausted
+   retries must stop the job. Repeating in the old domain cannot clear the latch.
+4. Advance only on **exit 0 plus `PIE-PUERTS-GEN-OK`**. This retry checks the full
+   fingerprint/output manifest and skips GenV2/Refresh when already fresh, so it
+   does not rewrite the scripts it just compiled. Deterministic force-generation
+   with identical C# contents does not itself require another compilation.
+5. Start the actual build in a separate process with the same final settings.
+   Do not checkout, resync, clean generated output, switch target, or change
+   settings between preparation and build. PC and Quest need separate target
+   preparations; a new attempt/workspace does not inherit the previous attempt's
+   successful self-heal unless the complete matching outputs/stamp are retained.
+
+The gate still refuses stale or uncompiled bindings. A failure after in-build
+self-heal is **not** a successful build and is not permission to archive/publish.
+The host build entry must check `BuildReport.summary.result == Succeeded` and
+`totalErrors == 0`, map exceptions/failure/cancellation to a non-zero process exit,
+and have the outer job validate this attempt's actual output before archiving or
+success cleanup. A Unity process exit code of 0 alone is not artifact proof.
+
+The production-source offline regression models queued compilation (including
+`isCompiling == false` immediately after generation), reload, no-op verification,
+partial generator failure, target isolation and strict refusal. It is not a real
+Unity/IL2CPP or build-machine acceptance run.
+
+## Diagnosing a same-workspace stale retry
+
+A matching generated-output manifest is **not** proof of input freshness.
+Every stale decision now emits one `PIE-PUERTS-STATUS` JSON record, with the gate
+using `caller=build-gate`. The exception also names its actual `reason`.
+
+- `compile-required`: the domain-local latch and its first cause are present,
+  together with a domain ID. A new process does not inherit that static latch;
+  another operation in the new domain may set it again.
+- `required-output-missing` / `required-output-empty`: `detail` identifies the
+  first required file. Even a matching hash for an empty file cannot pass this
+  check.
+- Stamp, schema, output-count/path/hash and parse/read failures have distinct
+  reasons and a `stage`. Inspection exceptions include their type rather than
+  silently looking like a fingerprint inequality.
+- `fingerprint-mismatch`: `outputManifest=match`, full `storedFingerprint` and
+  `currentFingerprint`, and bounded input differences distinguish changed input
+  from damaged generated output. Checks skipped by an earlier failure explicitly
+  say `not-checked` / `not-evaluated`; those are not assertions of equality.
+
+New stamps carry optional versioned input diagnostics from the **same snapshot
+used before generation**, never a replacement snapshot after define repair.
+They contain component/input digests, not source text, raw define values or
+machine-absolute input paths. Input file identifiers follow the existing basename
+identity; duplicate identifiers are compared as multisets, with counts, rather
+than pretending to identify one of several same-named files. The log shows at
+most 12 differences and an omitted count. Persisted manifests cap at 32768
+records and explicitly report truncation. Diagnostic metadata is not freshness
+authority: the v2 fingerprint, schema and all output checks remain unchanged.
+Legacy stamps remain supported; when their input history is absent, the record
+says `unavailable-legacy-stamp` rather than inventing a historical comparison.
+
+One reproducible **candidate**, not a diagnosis of every host: generated source
+bytes are excluded from input hashing, but compiling them can materialize a new
+Editor/Player assembly (for example an otherwise absent `Assembly-CSharp`). That
+changes compilation graph inputs even when every generated file still matches.
+The added regression reproduces this state and identifies the assembly input
+change. ProjectSettings/defines or configure inputs changing in a build entry are
+other possibilities. Keep their checks; use the observed reason and differences
+before attributing a real build failure.
+
+For a separate read-only inspection after Unity loads/compiles the project
+(set `PIE_PUERTS_GEN_STRICT=1` so startup auto-generation is unconditionally suppressed):
+
+```bash
+export PIE_PUERTS_GEN_STRICT=1
+Unity -batchmode -projectPath <same-project> -buildTarget Android \
+  -executeMethod Pie.Editor.PiePuerTSBindingGenerator.CheckFreshnessBatch -quit
+```
+
+This entry does not generate, repair defines, rewrite the stamp or refresh.
+It returns 1 when stale, 2 when otherwise fresh but the Editor is busy, and 0
+with `PIE-PUERTS-CHECK-OK` when its snapshot is fresh and idle. It does not apply
+host-specific final build settings and does not replace explicit preparation or
+prove that a later build succeeded. Compare it with the gate's own record after
+the host entry has applied its final settings. If the new status marker is absent
+from a failing gate log, first verify which package C# source actually ran.
+
+The synthetic regression now also launches **new executable processes** to verify
+an unchanged persisted stamp and to diagnose source-only drift with byte-identical
+outputs. This strengthens cross-process coverage; it remains a .NET fixture, not
+a Unity compilation or Quest/Gradle acceptance run.
+
 ## Isolated smoke player
 
 Smoke uses `productName=PieSmoke` so RPC identity and writable data do not collide
@@ -97,7 +204,7 @@ with the host game. The fingerprint deliberately includes ProjectSettings and
 custom Configure inputs: **ordinary host bindings are not assumed valid for this
 identity**. Do not disable strict mode or remove productName from the fingerprint.
 Use a closed test project, set its desired backend to IL2CPP, and run separate
-Unity processes with the same active Standalone target:
+Unity processes with the same active Standalone or Android target:
 
 ```bash
 export PIE_PUERTS_GEN_STRICT=1
@@ -195,6 +302,7 @@ do not leave the disable define alongside GenV2 output.
 | platform | status |
 | --- | --- |
 | Standalone Windows/macOS/Linux IL2CPP | allowed target family; dogfood validation was macOS, Unity 6000.0.67f1; Windows/Linux still need platform verification |
+| Android / Quest IL2CPP | allowed target family; requires Android PuerTS/V8 native plugin, matching active target, and target-specific generated outputs; real device validation must be recorded separately |
 | Editor (Mono) | reflection path requires the runtime delegate ABI registrations above; ungenerated fallback native regression still needs verification |
 | iOS / WebGL | **unsupported** by this product pipeline; implicit generation warns/skips, explicit generation and IL2CPP builds fail actionably |
 | Consoles / other targets | **unsupported** until separately validated |
@@ -224,7 +332,7 @@ Minimum supported Unity remains 2022.3; the generation path is validated on
   new process after compilation. Further target/config changes can need more retries.
 - `error CS0246: UnityEngine_Vector3_Wrap ...` after generation: a stale
   `PUERTS_DISABLE_IL2CPP_OPTIMIZATION` define is present. The auto-generate
-  pass and the build gate can heal this on Standalone outside strict mode;
+  pass and the build gate can heal this on Standalone/Android outside strict mode;
   strict mode requires explicit generation. Manual fix: remove the define from
   Project Settings > Player > Scripting Define Symbols.
 - Generation appears to do nothing in a fresh clone: check

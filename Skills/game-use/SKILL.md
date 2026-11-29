@@ -1,6 +1,6 @@
 ---
 name: game-use
-description: Play a Unity game toward a goal with the game-use decision loop - research the game, write a harness (facts, options, status), run it against a decider (Jev, scripted, or replay), and report. Use when the user wants the agent to play a game, QA a system by playing it, or drive a character.
+description: Play a Unity game toward a goal with the game-use decision loop - research the game, write a harness (facts, options, status), run it against scripted, generic decisionApi, hybrid scripted+decisionApi, or replay deciders, and report. Use when the user wants the agent to play a game, QA a system by playing it, or drive a character.
 ---
 
 # Game Use
@@ -27,9 +27,34 @@ For a goal you research the game and produce exactly three things:
 
 Optional: a `setup()` for reset/probes, a `plan` of steps for multi-step goals,
 `progress(obs)` returning a stable game-defined progress token (score,
-checkpoint, high-water mark), and `tempo` (decisions/second: 0.5 deliberate ..
-8 reflex). With `progress`, changing clocks or merely running an option does
-not reset the stall budget.
+checkpoint, high-water mark), `visual(obs)` returning a low-res `VisualFrame`
+only on blind spots (modal UI / unknown entity / stalled), and `tempo`
+(decisions/second: 0.5 deliberate .. 8 reflex). With `progress`, changing
+clocks or merely running an option does not reset the stall budget.
+
+## Perception & Working Memory (v2)
+
+For non-trivial 3D/open scenes, do not dump every scene object into `observe()`:
+- **Unity C# side**: read authoritative game managers first (inventory, quests,
+  UI/action-map, spawn/enemy registries), and use `Pie.GameUse.PieLayerProfile`
+  (5-mask fail-closed physics masks with auto-derived `WalkBlockerMask`) +
+  `Pie.GameUse.PieSpatialProbe<T>` (`epoch`-scoped `colliderInstanceId` O(1)
+  cache, self-collider filtering, bounded `OverlapBounded`, `HasLineOfSight`,
+  `EvaluateZone`) for spatial verification.
+- **JS harness side**: use `ctx.gameUse.createWorldMemory()` (four channels:
+  `env`, `actors`, `items`, `zones` + `ArchetypeCard` registry + freshness
+  decay + action failure cooldowns) and `ctx.gameUse.projectWorkingMemory()`
+  (channel quotas + salience ranking + role-based LOD pruning) so each tick's
+  `situation` stays compact (`<= 10-12` key entities).
+- **On-demand visual escalation**: keep ordinary ticks text-only; call
+  `ctx.gameUse.shouldEscalateVisual(memory, { nowS })` and, only when it
+  returns `{ escalate: true, reason }`, call
+  `await ctx.gameUse.captureSmallFrame({ reason })` from `harness.visual(obs)`
+  (or attach as `obs._visual`). `PlayLoop` forwards the frame to
+  `request.visual`, strips raw `base64` before saving `DecisionRecord`, and
+  persists at most the latest 2 keyframes as local files reported under
+  `visual frames (pull via read_file if needed):` so the main agent never pays
+  context bloat unless it explicitly pulls a frame with `read_file`.
 
 ## Workflow
 
@@ -38,13 +63,34 @@ not reset the stall budget.
 2. Write the harness against the game surface (reads/writes you verified).
 3. Run it: `game_use_run` with the harness module source (default export
    or a named `harness` export), a `readPath`, and a decider —
-   `policySource` (a scripted policy expression) or `jev: {key}`. The same
+   `policySource` (deterministic scripted policy), `decisionApi` (generic
+   `systemone` / `openai-compat` / `openai-responses` endpoint, or
+   `decisionApi: "default"` from `~/.pie/models.json`), both together for
+   hybrid escalation, or legacy `jev: {key}`. The same
    call as a script is `ctx.gameUse.playWithHarness` in `unity_script_run`.
    Pass `resetPath` to start from a clean state and `runInBackground: true`
-   for unattended runs. In the `game_use_run` form, observe/run bodies may
-   reference `ctx` directly (the tool splices the harness into a driver that
-   has it). Start with the scripted policy if your facts already decide the
-   game (free, exact); switch to Jev when judgment is needed.
+   for unattended runs. Both options also work on `playWithHarness`: input
+   ownership is acquired first, then optional background/reset calls run before
+   the original harness setup. Setup is called once; cancellation, exceptions,
+   expired leases or revoked ownership stop it before observation. Reset must
+   retain the lease (use an in-scene reset; author scene changes before running).
+   The native session restores the pre-acquisition background setting. A false
+   or omitted background option does not disable the owned session's temporary
+   background routing. In the `game_use_run` form, observe/run bodies may
+   reference `ctx` directly: the driver constructs the module inside a scoped
+   async factory after acquisition, preserving module top-level await. Direct
+   factories may also be async; cancellation/ownership is checked again after
+   initialization. In direct scripts use `harness: ctx => ({ ... })`
+   and close over that factory parameter, not the outer script ctx. This keeps
+   late catch/finally branches bound to the original owner. Ambient method
+   dispatch/waits cannot borrow an active GameUse lease; existing ordinary
+   waits/results retain their original no-scope identity. Read-only query,
+   inspect and runtime.get remain available to concurrent observers. Object
+   harnesses remain valid when they use only surface.read/act, without ambient
+   ctx calls. Start with the scripted policy if your facts already decide the
+   game (free, exact); add `decisionApi` (and `visualDecisionApi` for blind-spot
+   frames) when semantic judgment is needed (`jev` remains supported as a
+   compatibility alias).
 4. Read the report: outcome, decisions, where it stalled, what failed —
    plus detector findings (log errors, frame spikes) observed while
    playing. A QA verdict is the goal result AND the findings: "won, but
@@ -55,10 +101,29 @@ not reset the stall budget.
 
 ## Deciders
 
-- `jev` — fast semantic choice (~300ms, ~40 tokens). Needs TYPESAFE_API_KEY.
-- `scripted` — your policy as code, zero cost, fully deterministic. Use for
-  regression and for games whose facts already decide them.
+- `scripted` (`policySource` / `policy`) — deterministic policy as code, `0ms` /
+  `$0`. Primary path for regression and clear tactical branches.
+- `decision-api` (`decisionApi`) — generic low-cost remote decision endpoint
+  supporting `protocol: "systemone"` (TypeSafe Jev & compatible),
+  `protocol: "openai-compat"` (`/v1/chat/completions`), or
+  `protocol: "openai-responses"` (`/v1/responses`),
+  with built-in LRU cache and bounded retry. Prefer `decisionApi: "default"`
+  (resolves `~/.pie/models.json` `gameUse.decision`) or
+  `{ provider, modelId }` (auto-infers protocol & image capability from
+  `~/.pie/models.json`) instead of passing plaintext `apiKey`; for
+  `visualDecisionApi`, prefer a fast non-reasoning multimodal model (e.g.
+  `gpt-6-luna`) for low in-loop latency.
+- **Hybrid (`policySource` + `decisionApi`)** — both are first-class together:
+  `policy` runs first; returning an option name executes at `0ms`/`$0`, while
+  returning `null`/`undefined` escalates that single tick to `decisionApi`
+  (optionally bounded by `maxRemoteDecisions` and routed to `visualDecisionApi`
+  when `request.visual` is attached).
+- `jev` — legacy shorthand for `decisionApi` (`protocol: "systemone"`).
 - `replay` — recorded choices replayed in order; the test double.
+- **Explore → Sediment (`evaluatePolicyOnTrace`)** — evaluate a candidate
+  `scripted` policy offline against recorded exploration `decisions` (`0ms` /
+  `$0`) to quantify coverage, agreement on covered ticks, disagreements, and
+  avoided remote calls/tokens before promoting rules into regression.
 
 ## Rules
 
@@ -76,7 +141,7 @@ export async function run(ctx) {
   const episode = await ctx.gameUse.playWithHarness({
     readPath: "CS.MyGame.Snapshot",   // static C# method returning state JSON
     maxSeconds: 60,                   // hard episode cap
-    harness: {
+    harness: ctx => ({
       goal: "Collect all three sparks",
       tempo: 1,                       // decisions/second; 0.5 deliberate .. 8 reflex
       stallSeconds: 12,               // no-progress budget before "stalled"
@@ -100,7 +165,7 @@ export async function run(ctx) {
         if (obs.moves > 60) return { state: "failed", note: "wandered" };
         return { state: "running" };
       },
-    },
+    }),
     policy: (request) => {              // your scripted policy; omit for first-listed
       let best, bestScore = Infinity;
       for (const [name, o] of Object.entries(request.options))
@@ -116,13 +181,15 @@ export async function run(ctx) {
 Notes on the shape:
 - `status` returns `{ state: "running" | "done" | "failed", note?, evidence? }` —
   a plain string does not parse; nonterminal ticks return `running`.
-- `policy` (scripted) and `jev` (live model) are mutually exclusive; passing
-  neither runs the game-neutral first-listed policy. Passing both throws.
-  `fallbackPolicy` / `fallbackPolicySource` optionally overrides the same
-  first-listed default for Jev degradation. Game-specific scoring belongs in
-  your policy or sample, never in PieUnity's core.
+- `policy` (scripted) and `decisionApi` may be passed **together** for hybrid
+  on-demand escalation (`policy` returns `null`/`undefined` to escalate a tick;
+  pair with `maxRemoteDecisions` and optional `visualDecisionApi`). Legacy `jev`
+  remains mutually exclusive with `policy` and `decisionApi`. Passing none runs
+  the game-neutral first-listed policy. `fallbackPolicy` / `fallbackPolicySource`
+  optionally overrides the same first-listed default for remote degradation.
+  Game-specific scoring belongs in your policy or sample, never in PieUnity's core.
 - An option's `run` acts on the game the way you verified while researching:
-  close over `ctx.runtime.call("CS.MyGame.Step", [dx, dz])` (or
+  close over the factory's scoped `ctx.runtime.call("CS.MyGame.Step", [dx, dz])` (or
   `CS.Pie.GameUse.PieInputHands.Press` for key synthesis). The `surface`
   argument is for reads; its `act` is only wired when a host-provided
   harness sets an act path, so don't rely on it in an inline harness.

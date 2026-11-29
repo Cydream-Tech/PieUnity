@@ -8,15 +8,14 @@ using UnityEngine.InputSystem.LowLevel;
 namespace Pie.GameUse
 {
     /// <summary>
-    /// Game Use input hands (MVP3b): the only C# addition of the Game Use
-    /// design. Synthesizes Input System device state so a game-use decider
+    /// Game Use input hands. Synthesizes Input System device state so a game-use decider
     /// can play any game that reads Keyboard/Mouse through the Input System
     /// — no per-game adapter needed for input.
     ///
     /// The surface mirrors the field-studied Autopilot hands: press (tap),
     /// hold (leased until released), release, release_all, plus a 2D move
     /// axis for twin-stick style reads. Calls are queued and applied on the
-    /// next Update so device state never changes mid-frame from a script.
+    /// next Dynamic input update so device state never changes mid-frame from a script.
     ///
     /// Reachable from scripts as CS.Pie.GameUse.PieInputHands.* and from the
     /// dev RPC host as game_use.input.*. Compiled only when the Input System
@@ -46,6 +45,152 @@ namespace Pie.GameUse
         // Desired state can be empty before the device has received its up-edge.
         private static bool _lastEmittedDown;
         private static bool _releaseQueued;
+        private static PieInputSession _session;
+        private static string _owner;
+        private static string _lastReleasedOwner;
+        private static string _cleanupError;
+        private static bool _acquiring, _releaseRequested, _releasing;
+        private static ushort _mouseButtons;
+        private static Vector2 _mouseDelta;
+        private static bool _mouseQueued;
+        // Only legacy input writes into the current (non-owned) devices. Remember
+        // where a down-edge was sent so shutdown can queue the matching up, even
+        // when no more Dynamic updates arrive before the driver is disabled.
+        private static Keyboard _legacyDownKeyboard;
+        private static Mouse _legacyDownMouse;
+        private static bool Finite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+
+        internal static bool HasOwnedInput => _session != null && !_acquiring && !_releasing && _cleanupError == null;
+        private static string Disabled() => Json(false, "GameUse disabled");
+        internal static string StopInput()
+        {
+            if (_session != null) return EndOwnedInput(_owner);
+            if (_driver)
+            {
+                if (_legacyDownKeyboard != null && _legacyDownKeyboard.added && _legacyDownKeyboard.enabled)
+                    InputSystem.QueueStateEvent(_legacyDownKeyboard, new KeyboardState());
+                if (_legacyDownMouse != null && _legacyDownMouse.added && _legacyDownMouse.enabled)
+                    InputSystem.QueueStateEvent(_legacyDownMouse, new MouseState { position = _legacyDownMouse.position.ReadValue() });
+                ClearInputState();
+                RetireDriver();
+            }
+            return Json(true, null);
+        }
+
+        [UnityEngine.Scripting.Preserve]
+        public static string BeginOwnedInput(string owner, double seconds)
+        {
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            if (string.IsNullOrEmpty(owner) || double.IsNaN(seconds) || double.IsInfinity(seconds) || seconds <= 0) return Json(false, "invalid owner or lease");
+            if (_session != null || _cleanupError != null) return Json(false, "input occupied or restoration failed");
+            if (_activeEpisodeFrames > 0 || Time.realtimeSinceStartupAsDouble < _episodeDeadline
+                || Pending.Count > 0 || Held.Count > 0 || _axisQueued || _axis.sqrMagnitude > 0
+                || _mouseQueued || _mouseButtons != 0 || _lastEmittedDown || _releaseQueued)
+                return Json(false, "legacy input still active");
+            EnsureDriver();
+            _owner = owner;
+            _releaseRequested = false;
+            _acquiring = true;
+            try
+            {
+                _session = new PieInputSession();
+                _session.Revoked = () => EndOwnedInput(owner);
+                _session.Acquire();
+            }
+            catch (Exception error)
+            {
+                _acquiring = false;
+                if (_session != null) EndOwnedInput(owner);
+                else { _owner = null; RetireDriver(); }
+                return Json(false, error.Message);
+            }
+            finally { _acquiring = false; }
+            if (_releaseRequested)
+            {
+                EndOwnedInput(owner);
+                return Json(false, "input revoked during acquisition");
+            }
+            _activeEpisodeFrames = 0;
+            _episodeDeadline = Time.realtimeSinceStartupAsDouble + seconds;
+            return Json(true, null);
+        }
+
+        [UnityEngine.Scripting.Preserve]
+        public static string EndOwnedInput(string owner)
+        {
+            if (_session == null && _cleanupError == null && !string.IsNullOrEmpty(owner) && owner == _lastReleasedOwner)
+                return Json(true, null); // Only the last completed owner's receipt; never touches a newer session.
+            if (_session == null || owner != _owner) return Json(false, "owner mismatch");
+            // Device callbacks can synchronously request cancellation inside AddDevice.
+            // Finish constructing the rollback inventory before disposing it.
+            if (_acquiring) { _releaseRequested = true; return Json(true, null); }
+            if (_releasing) return Json(true, null); // Nested device callbacks share this in-progress release.
+            ClearInputState();
+            PieGameWatch.Stop();
+            _releasing = true;
+            try { _session.Dispose(); }
+            catch (Exception error) { _cleanupError = error.ToString(); return Json(false, _cleanupError); }
+            finally { _releasing = false; }
+            // Discard anything queued by synchronous device listeners during Dispose.
+            ClearInputState();
+            _lastReleasedOwner = owner;
+            _releaseRequested = false;
+            _session = null; _owner = null; _cleanupError = null;
+            RetireDriver();
+            return Json(true, null);
+        }
+
+        private static void ClearInputState()
+        {
+            Pending.Clear(); Held.Clear();
+            _axis = _queuedAxis = _mouseDelta = Vector2.zero;
+            _axisQueued = _mouseQueued = _lastEmittedDown = _releaseQueued = false;
+            _mouseButtons = 0;
+            _activeEpisodeFrames = 0; _episodeDeadline = 0;
+            _legacyDownKeyboard = null; _legacyDownMouse = null;
+        }
+
+        [Serializable]
+        private sealed class InputStatus
+        {
+            public bool active, restored;
+            public string owner, cleanupError;
+            public double leaseSeconds;
+            public int keyboardId, mouseId, pending, buttons;
+            public Vector2 axis, delta;
+            public string[] held;
+        }
+        [UnityEngine.Scripting.Preserve]
+        public static string Status() => JsonUtility.ToJson(new InputStatus {
+            active = _session != null && _cleanupError == null, restored = _session == null && _cleanupError == null,
+            owner = _owner, cleanupError = _cleanupError,
+            leaseSeconds = Math.Max(0, _episodeDeadline - Time.realtimeSinceStartupAsDouble),
+            keyboardId = _session?.Keyboard?.deviceId ?? 0, mouseId = _session?.Mouse?.deviceId ?? 0,
+            pending = Pending.Count + (_axisQueued ? 1 : 0) + (_mouseQueued ? 1 : 0),
+            buttons = _mouseButtons, axis = _axis, delta = _mouseDelta,
+            held = new List<Key>(Held).ConvertAll(key => key.ToString()).ToArray()
+        });
+
+        [UnityEngine.Scripting.Preserve]
+        public static string MouseLook(float dx, float dy)
+        {
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            if (!Finite(dx) || !Finite(dy) || !Finite(_mouseDelta.x + dx) || !Finite(_mouseDelta.y + dy)) return Json(false, "non-finite delta");
+            if (!_driver && dx == 0 && dy == 0) return Json(true, null);
+            EnsureDriver(); _mouseDelta += new Vector2(dx, dy); _mouseQueued = true;
+            return Json(true, null);
+        }
+        [UnityEngine.Scripting.Preserve]
+        public static string MouseButton(int button, bool down)
+        {
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            if (button < 0 || button > 4) return Json(false, "invalid mouse button");
+            if (!down && !_driver) return Json(true, null);
+            EnsureDriver();
+            if (down) _mouseButtons |= (ushort)(1 << button); else _mouseButtons &= (ushort)~(1 << button);
+            _mouseQueued = true;
+            return Json(true, null);
+        }
 
         /// <summary>Declare an episode in progress for the next N frames:
         /// re-assert synthesized state every frame so interleaved human
@@ -53,7 +198,9 @@ namespace Pie.GameUse
         [UnityEngine.Scripting.Preserve]
         public static string SetEpisodeActive(int frames)
         {
-            EnsureDriver();
+            if (_session != null || _cleanupError != null) return Json(false, "owned input active");
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            if (frames > 0) EnsureDriver();
             var n = frames <= 0 ? 0 : frames > 100000 ? 100000 : frames;
             _activeEpisodeFrames = n;
             _episodeDeadline = 0;
@@ -64,7 +211,9 @@ namespace Pie.GameUse
         [UnityEngine.Scripting.Preserve]
         public static string SetEpisodeSeconds(float seconds)
         {
-            EnsureDriver();
+            if (_session != null || _cleanupError != null) return Json(false, "owned input active");
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            if (seconds > 0 && Finite(seconds)) EnsureDriver();
             _activeEpisodeFrames = 0;
             _episodeDeadline = seconds > 0 && !float.IsInfinity(seconds)
                 ? Time.realtimeSinceStartupAsDouble + seconds : 0;
@@ -74,9 +223,10 @@ namespace Pie.GameUse
         [UnityEngine.Scripting.Preserve]
         public static string Press(string keyName)
         {
-            EnsureDriver();
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
             var key = ParseKey(keyName);
             if (key == null) return Json(false, $"unknown key {keyName}");
+            EnsureDriver();
             Enqueue(key.Value, true);
             Enqueue(key.Value, false, framesDelay: 2); // down now, up two frames later
             return Json(true, null);
@@ -86,9 +236,10 @@ namespace Pie.GameUse
         public static string Hold(
 string keyName)
         {
-            EnsureDriver();
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
             var key = ParseKey(keyName);
             if (key == null) return Json(false, $"unknown key {keyName}");
+            EnsureDriver();
             Enqueue(key.Value, true);
             return Json(true, null);
         }
@@ -97,9 +248,10 @@ string keyName)
         public static string Release(
 string keyName)
         {
-            EnsureDriver();
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
             var key = ParseKey(keyName);
             if (key == null) return Json(false, $"unknown key {keyName}");
+            if (!_driver) return Json(true, null);
             Enqueue(key.Value, false);
             return Json(true, null);
         }
@@ -108,9 +260,12 @@ string keyName)
         public static string ReleaseAll(
 )
         {
-            EnsureDriver();
+            if (!_driver) return Json(true, null);
             Pending.Clear();
             Held.Clear();
+            _mouseButtons = 0;
+            _mouseDelta = Vector2.zero;
+            _mouseQueued = true;
             _axis = Vector2.zero;
             _queuedAxis = Vector2.zero;
             _axisQueued = false;
@@ -122,6 +277,9 @@ string keyName)
         [UnityEngine.Scripting.Preserve]
         public static string SetAxis(float x, float y)
         {
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            if (!Finite(x) || !Finite(y)) return Json(false, "non-finite axis");
+            if (!_driver && x == 0 && y == 0) return Json(true, null);
             EnsureDriver();
             _queuedAxis = new Vector2(Mathf.Clamp(x, -1f, 1f), Mathf.Clamp(y, -1f, 1f));
             _axisQueued = true;
@@ -131,7 +289,6 @@ string keyName)
         [UnityEngine.Scripting.Preserve]
         public static string HeldKeys()
         {
-            EnsureDriver();
             var names = new List<string>();
             foreach (var key in Held) names.Add(key.ToString());
             return $"[{string.Join(",", names)}]";
@@ -162,14 +319,70 @@ string keyName)
             return Enum.TryParse<Key>(name, true, out var key) ? key : (Key?)null;
         }
 
-        private static string Json(bool ok, string error) => $"{{\"ok\":{ok.ToString().ToLowerInvariant()}{(error == null ? "" : $",\"error\":\"{error}\"")}}}";
+        private static string Escape(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t");
+        private static string Json(bool ok, string error) => $"{{\"ok\":{ok.ToString().ToLowerInvariant()}{(error == null ? "" : $",\"error\":\"{Escape(error)}\"")}}}";
 
-        /// <summary>Applies queued state on Update; created on first use.</summary>
+        /// <summary>Applies queued state before Dynamic input processing; created on first use.</summary>
         [DefaultExecutionOrder(-1000)]
         private sealed class PieInputHandsDriver : MonoBehaviour
         {
+            internal bool retired;
+            private void OnEnable()
+            {
+                InputSystem.onBeforeUpdate += BeforeInput;
+                UnityEngine.SceneManagement.SceneManager.sceneUnloaded += SceneUnloaded;
+#if UNITY_EDITOR
+                UnityEditor.AssemblyReloadEvents.beforeAssemblyReload += Cleanup;
+                UnityEditor.EditorApplication.playModeStateChanged += PlayModeChanged;
+                // Runtime Update stops while Editor Play is paused. A native
+                // editor tick still expires the real-time lease and restores input.
+                UnityEditor.EditorApplication.update += Update;
+#endif
+            }
+            private void Cleanup() { if (ReferenceEquals(_driver, this)) StopInput(); }
+            private void SceneUnloaded(UnityEngine.SceneManagement.Scene scene) => Cleanup();
+#if UNITY_EDITOR
+            private void PlayModeChanged(UnityEditor.PlayModeStateChange state) { if (state == UnityEditor.PlayModeStateChange.ExitingPlayMode) Cleanup(); }
+#endif
+            private void OnDisable()
+            {
+                InputSystem.onBeforeUpdate -= BeforeInput;
+                UnityEngine.SceneManagement.SceneManager.sceneUnloaded -= SceneUnloaded;
+#if UNITY_EDITOR
+                UnityEditor.AssemblyReloadEvents.beforeAssemblyReload -= Cleanup;
+                UnityEditor.EditorApplication.playModeStateChanged -= PlayModeChanged;
+                UnityEditor.EditorApplication.update -= Update;
+#endif
+                Cleanup();
+            }
+            private void OnDestroy() => Cleanup();
+            private void OnApplicationQuit() => Cleanup();
             private void Update()
             {
+                if (!ReferenceEquals(_driver, this)) return;
+                if (_session != null) { if (Time.realtimeSinceStartupAsDouble >= _episodeDeadline) Cleanup(); return; }
+                // Legacy Press/Hold/SetAxis have no lease. Drop the driver only
+                // after the final queued device up/neutral event was emitted.
+                if (_cleanupError == null && Pending.Count == 0 && Held.Count == 0 && !_axisQueued && Mathf.Abs(_axis.x) < 0.01f && Mathf.Abs(_axis.y) < 0.01f
+                    && !_mouseQueued && _mouseButtons == 0 && !_lastEmittedDown && !_releaseQueued
+                    && _activeEpisodeFrames == 0 && Time.realtimeSinceStartupAsDouble >= _episodeDeadline)
+                { _axis = _queuedAxis = Vector2.zero; RetireDriver(); }
+            }
+            private void BeforeInput()
+            {
+                if (InputState.currentUpdateType != InputUpdateType.Dynamic || _acquiring || _releasing || retired) return;
+                if (_session != null && Time.realtimeSinceStartupAsDouble >= _episodeDeadline) { Cleanup(); return; }
+                if (_cleanupError != null) return;
+                // Mouse's standard delta control resets in InputSystem's update phase;
+                // queued events run afterwards, using normal action processing.
+                var mouse = _session?.Mouse ?? Mouse.current;
+                if (mouse != null && (_mouseQueued || _mouseButtons != 0 || _session != null))
+                {
+                    InputSystem.QueueStateEvent(mouse, new MouseState { position = mouse.position.ReadValue(), delta = _mouseDelta, buttons = _mouseButtons });
+                    if (_session == null) _legacyDownMouse = _mouseButtons == 0 ? null : mouse;
+                    _mouseDelta = Vector2.zero; _mouseQueued = false;
+                }
+                else if (mouse == null && _session == null && _mouseButtons == 0) { _mouseQueued = false; _mouseDelta = Vector2.zero; }
                 // Drain pending changes into the held set; frame markers (null)
                 // just advance the queue by one Update.
                 while (Pending.Count > 0)
@@ -186,8 +399,14 @@ string keyName)
                 }
                 // One whole-keyboard state event per Update: wasPressedThisFrame
                 // in games sees the delta against the previous event.
-                var keyboard = Keyboard.current;
-                if (keyboard == null) return;
+                var keyboard = _session?.Keyboard ?? Keyboard.current;
+                if (keyboard == null)
+                {
+                    if (_activeEpisodeFrames > 0) _activeEpisodeFrames--;
+                    // No device needs the pending legacy up-edge (e.g. unplug).
+                    _releaseQueued = _lastEmittedDown = false;
+                    return;
+                }
                 var idle = Held.Count == 0 && Mathf.Abs(_axis.x) < 0.01f && Mathf.Abs(_axis.y) < 0.01f;
                 var episodeActive = _activeEpisodeFrames > 0 || Time.realtimeSinceStartupAsDouble < _episodeDeadline;
                 if (idle && !episodeActive && !_lastEmittedDown && !_releaseQueued)
@@ -204,18 +423,42 @@ string keyName)
                 if (_axis.x > 0.5f) pressed.Add(Key.D);
                 InputSystem.QueueStateEvent(keyboard, new KeyboardState(pressed.ToArray()));
                 _lastEmittedDown = pressed.Count > 0;
+                if (_session == null) _legacyDownKeyboard = _lastEmittedDown ? keyboard : null;
                 _releaseQueued = false;
             }
         }
 
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        private static void RetireDriver()
+        {
+            var driver = _driver;
+            _driver = null;
+            _legacyDownKeyboard = null; _legacyDownMouse = null;
+            if (!driver) return;
+            // Defer destruction as required by Play mode, but fence OnDestroy
+            // and remove subscriptions now. Same-frame reacquisition is legal.
+            driver.retired = true;
+            driver.enabled = false;
+            UnityEngine.Object.Destroy(driver.gameObject);
+        }
+
         private static void EnsureDriver()
         {
+            // A real domain reload clears the static reference but can retain the
+            // DontDestroyOnLoad component. Rebind it instead of adding a second
+            // input-update subscriber. Ignore prefab/assets without a live scene.
+            if (_driver == null)
+                foreach (var existing in Resources.FindObjectsOfTypeAll<PieInputHandsDriver>())
+                    if (existing != null && !existing.retired && existing.gameObject.scene.IsValid()) { _driver = existing; break; }
             // Unity's destroyed-object null check: a driver destroyed by a
             // script-task cleanup or a scene teardown must be rebuilt, so
             // compare against null the Unity way (a dead UnityEngine.Object
             // still compares equal to null through the overloaded ==).
-            if (_driver != null) return;
+            if (_driver != null)
+            {
+                _driver.gameObject.SetActive(true);
+                _driver.enabled = true;
+                return;
+            }
             var go = new GameObject("PieInputHands");
             UnityEngine.Object.DontDestroyOnLoad(go);
             _driver = go.AddComponent<PieInputHandsDriver>();

@@ -275,6 +275,103 @@ Expected marker: `RUNNER-RPC-CHECK-OK`. The entry exits Unity itself. Use the ac
 strict prepare/build/Player workflow above to verify native linking and stamp
 freshness; the offline generator double cannot prove those.
 
+## GameUse owned setup parity (no model calls)
+
+Offline coverage:
+
+```bash
+node --import tsx --test products/pie-unity/test/game-use-owned-input.test.ts products/pie-unity/test/game-use-run-tool.test.ts
+```
+
+The shared driver forwards `resetPath` / `runInBackground` into the owned bridge.
+Tests cover acquisition rejection, concurrent calls, setup-stage cancellation,
+exceptions, stale/revoked/expired ownership, original setup receiver/once-only
+execution, and restoration of both initial background values. Native restoration
+is not inferred from these doubles.
+
+In a running owned FPS fixture, from the monorepo root:
+
+```bash
+node --import tsx scripts/verify-pie-unity-game-use-setup.mjs --project OWNED_PROJECT --report NEW.json
+```
+
+This engineering canary runs 12 native combinations of direct/generated-driver
+entry, initial background false/true, and success/throw/lease revocation. Every
+case compares settings identity, devices, pairings and quiet/released input.
+It neither resets gameplay objectives nor calls a model. Reports and original
+requests are immutable. This does not establish actual scene-unload/Play-exit/
+assembly-reload sequencing or Player/IL2CPP support; those are separate probes.
+
+The screenshot-jobs offline harness explicitly restores its selected TFM before
+`dotnet run --no-restore --framework ...`, using installed SDK-compatible runtime
+selection and a local-only restore source. Windows exercises real directory
+junctions (not privilege-dependent symbolic links); other hosts use symbolic
+links. Traversal rejection and trusted-ancestor alias assertions remain enabled
+for editor, WebGL and player compile variants. No OS privilege setting is changed.
+
+## GameUse real Editor lifecycle and bounded stress (no model calls)
+
+These are opt-in native engineering checks, not ordinary gameplay actions or
+release gates. Use only the monorepo's owned disposable FPS fixture, with current
+C# sources/bundle, actual Play mode and both authored A/B scene assets present.
+Never point the scene/Play/reload supervisor at a user game. See
+`scripts/fixtures/pie-unity-game-use-fps/README.md` for preparation and native quit
+sentinel ownership.
+
+```bash
+node scripts/verify-pie-unity-game-use-lifecycle.mjs --project OWNED_PROJECT --report-dir NEW_LIFECYCLE_DIR
+node scripts/verify-pie-unity-game-use-fps.mjs --project OWNED_PROJECT --case lease-loss --report NEW_LEASE_LOSS.json
+node scripts/verify-pie-unity-game-use-fps.mjs --project OWNED_PROJECT --case scope --report NEW_SCOPE.json
+node scripts/verify-pie-unity-game-use-stress.mjs --project OWNED_PROJECT --report-dir NEW_STRESS_DIR --rounds 3
+```
+
+The lifecycle verifier submits one canonical native supervisor and reads its
+write-once result across actual scene unload/switch, Play exit/reentry and
+assembly reload. It checks low-FPS key edges/mouse quietness, timeScale0 expiry,
+and Editor Pause expiry/reuse. Event leases outlive the bounded supervisor and
+must still be owned immediately before the trigger; pause evidence requires a
+live pre-pause lease, paused=true and a frozen native frame beyond its real-time
+deadline. Explicit End/recovery calls cannot substitute for passing events.
+The separate lease-loss case records the actual sceneUnloaded callback before
+the lease deadline and requires the host to reject a late controller input,
+without rescue. Failures are retained before emergency cleanup.
+
+Stress is bounded to 1–10 rounds of input/cancel/setup/lease-loss/input-after,
+using existing canonical verifiers sequentially. It compares first/last
+settings/devices/pairings, not just a final active=false flag. It does not repeat
+the entire domain-reload/pause sequence each round. Both tools require new report
+paths and do not resend an ambiguous start. Lifecycle/stress can change the
+engineering world: close/re-author before formal deterministic A/B.
+
+Current repair evidence: `.tmp/fps-mvp1/review-fix-final-a/` and
+`review-fix-final-b/` (same-harness native victory/hit, scope/async setup,
+4/2/4 input callback checks, final 3 stress rounds/15 cases),
+`review-fix-checks-r3/` (657/657 offline, 197/197 focused, 27/27 fixture,
+strict types/build/drift). Repaired native C# lifecycle evidence is
+`review-fix-native-r1/lifecycle/` (9 checks/30 samples), before the final
+async-factory extension; C# is unchanged, not an exact final-JS lifecycle run.
+The historical screenshot red, descriptor extraction error and correctly
+rejected wall-blocked canary remain separately retained.
+This remains Unity6000.3.22f1/InputSystem1.20.0/Windows Editor evidence, not
+minimum-version, human/hardware, arbitrary FPS or Player/IL2CPP acceptance.
+The failed OS keyboard automation attempt is retained separately; it is not a
+manual takeover pass.
+
+The owner-fence tests also cover old-scope gate/result delivery, scope teardown
+without cancelling the outer task, non-cooperating observer host-lock cleanup,
+late acquisition safety, scoped catch/finally rejection, ordinary null-scope
+compatibility, async factory cancellation/expiry and preserving Promise-returning
+runtime.call without exposing host-private callSync. The public driver uses an
+async scoped factory, retaining module top-level await. Direct scripts that use
+ctx inside a harness must pass `harness: ctx => ({ ... })`, not close over the
+ambient task ctx; pure surface object harnesses remain valid. Read-only observers
+may use query/inspect or runtime.get descriptors (extract `.value` for the native
+Snapshot string). All destructive fixture entrypoints require an owned marker;
+cancellation preflights every fixed output suffix before any write/RPC.
+Final independent review rounds found zero P0/P1 after fixes. These results do
+not assert absolute defect freedom. These are offline regressions, not evidence
+that arbitrary trusted user Promises/direct CS code can be forcibly terminated.
+
 ## Debugging Notes
 
 - If a request fails, check `Editor.log` for `PieHttpBridge` lines.

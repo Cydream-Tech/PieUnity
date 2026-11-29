@@ -86,6 +86,7 @@ namespace Pie.Editor
                 PieHostBridge.Register("pie.dev_rpc", PieDevRpc.InvokeHostCall);
                 PieHostBridge.Register("pie.host_bridge", PieHostBridge.InvokeHostBridge);
                 PieUnityCapabilitiesBootstrap.InitializeEditor();
+                PieGameViewMovie.RegisterCapability();
                 PieDevRpc.Register("rpc.thread_info", _ => JsonUtility.ToJson(new ThreadInfoPayload
                 {
                     mainThreadId = PieDevRpcDispatcher.MainThreadId,
@@ -107,6 +108,7 @@ namespace Pie.Editor
                 if (_wasPlaying && !playing)
                 {
                     PieUnityCapabilitiesBootstrap.InitializeEditor();
+                    PieGameViewMovie.RegisterCapability();
                     PieChatWindow.EnsureDevRpcReady();
                     PieChatWindow.DevRpcReconnect();
                 }
