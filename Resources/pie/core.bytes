@@ -52414,6 +52414,17 @@ ${formatAgentOutput(result, { operation: "game_use_run", full })}` : formatAgent
       CS.System.IO.Directory.CreateDirectory(dir);
     }
   }
+  function projectAgentsFileExists(projectRoot2) {
+    return CS.System.IO.File.Exists(getProjectAgentsPath(projectRoot2));
+  }
+  function backupProjectAgentsFile(projectRoot2) {
+    const agentsPath = getProjectAgentsPath(projectRoot2);
+    if (!CS.System.IO.File.Exists(agentsPath)) return null;
+    const existing = String(CS.System.IO.File.ReadAllText(agentsPath) ?? "");
+    const backupPath = `${agentsPath}.bak-${Date.now()}`;
+    CS.System.IO.File.WriteAllText(backupPath, existing);
+    return backupPath;
+  }
   function writeProjectAgentsFile(projectRoot2, content) {
     ensureProjectAgentsDir(projectRoot2);
     CS.System.IO.File.WriteAllText(getProjectAgentsPath(projectRoot2), content || "");
@@ -54436,16 +54447,18 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
       maxTokens: 0
     };
   }
-  function createRuntimeConfiguredModel(provider, modelId, baseUrl) {
+  function createRuntimeConfiguredModel(provider, modelId, baseUrl, apiProtocol) {
     const trimmedProvider = String(provider || "").trim();
     const trimmedModelId = String(modelId || "").trim();
     const trimmedBaseUrl = String(baseUrl || "").trim();
     if (!trimmedProvider || !trimmedModelId || !trimmedBaseUrl) return null;
+    const normalizedProtocol = String(apiProtocol || "").trim().toLowerCase();
+    const resolvedApi = normalizedProtocol === "openai-responses" ? "openai-responses" : normalizedProtocol === "anthropic-messages" ? "anthropic-messages" : "openai-completions";
     return {
       model: {
         id: trimmedModelId,
         name: trimmedModelId,
-        api: "openai-completions",
+        api: resolvedApi,
         provider: trimmedProvider,
         baseUrl: trimmedBaseUrl,
         reasoning: false,
@@ -54458,6 +54471,24 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
         contextWindow: 128e3,
         maxTokens: 8192
       }
+    };
+  }
+  function resolveUnityModelWithOverrides(bridge2, provider, modelId, overrides = {}) {
+    const resolved = resolveConfiguredModel(bridge2, provider, modelId, {
+      allowMissingApiKey: overrides.hasRuntimeApiKeyOverride === true
+    });
+    const baseUrl = String(overrides.baseUrlOverride || "").trim();
+    const explicitProtocol = String(overrides.apiProtocolOverride || "").trim().toLowerCase();
+    const explicitApi = explicitProtocol === "openai-completions" || explicitProtocol === "openai-responses" || explicitProtocol === "anthropic-messages" ? explicitProtocol : void 0;
+    const base = resolved || createRuntimeConfiguredModel(provider, modelId, baseUrl, explicitApi);
+    if (!base) return null;
+    let effectiveModel = baseUrl ? { ...base.model, baseUrl } : base.model;
+    if (explicitApi && effectiveModel.api !== explicitApi) {
+      effectiveModel = { ...effectiveModel, api: explicitApi };
+    }
+    return {
+      ...base,
+      model: applyRuntimeWebSearchOverride(effectiveModel, overrides.webSearchMode ?? "auto")
     };
   }
   function normalizeRuntimeWebSearchMode(value) {
@@ -55973,6 +56004,10 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
                 break;
               }
               const images = parsedImages.images;
+              if (await turn.run(() => host.handleLocalCommand(content, turn))) {
+                await host.finalizeRuntimeChatTurn("completed", "stop", void 0, turn);
+                break;
+              }
               if (!host.hasConfiguredModelSelection()) {
                 const message = host.getModelSelectionWarning();
                 host.emitRuntimeError(message, {
@@ -55988,10 +56023,6 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
               host.todoTool.resumeForUserText?.(content);
               const reminder = host.todoTool.getReminder?.();
               const finalContent = reminder ? `${reminder}${content}` : content;
-              if (await turn.run(() => host.handleLocalCommand(content, turn))) {
-                await host.finalizeRuntimeChatTurn("completed", "stop", void 0, turn);
-                break;
-              }
               const pendingMessage = createRuntimeUserMessage(content, displayContent, clientTurnId, Date.now(), images);
               await turn.run(() => host.persistCurrentSessionForRecoveryWithPendingUserMessage(pendingMessage));
               host.emitSessionSync();
@@ -56016,11 +56047,12 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
               const provider = stringField(data2, "provider") || "";
               const model = stringField(data2, "model") || "";
               const baseUrl = stringField(data2, "baseUrl");
+              const apiProtocol = stringField(data2, "apiProtocol");
               const verboseLogs = isRecord15(data2) && data2.verboseLogs === true;
               const webSearchMode = stringField(data2, "webSearchMode");
               const thinkingLevel = stringField(data2, "thinkingLevel");
               if (isRecord15(data2) && data2.verboseLogs !== void 0) host.setVerboseLogs(verboseLogs);
-              host.setModelSelection(provider, model, apiKey, baseUrl);
+              host.setModelSelection(provider, model, apiKey, baseUrl, apiProtocol);
               if (webSearchMode !== void 0) host.setRuntimeWebSearchMode(webSearchMode);
               if (thinkingLevel !== void 0) {
                 if (isThinkingSelectionLevel(thinkingLevel)) host.agent.state.thinkingLevel = thinkingLevel;
@@ -56667,21 +56699,46 @@ ${result.errors.join("\n")}` : "";
 ${loadedText}${errorText}`);
           return true;
         }
+        if (subcommand !== "list") {
+          host.emitLocalAssistantMessage(`Unknown /extensions subcommand "${subcommand}". Supported: /extensions [list|reload].`);
+          return true;
+        }
         const loaded = getLoadedExtensions();
         host.emitLocalAssistantMessage(loaded.length > 0 ? `Loaded extensions:
-${loaded.join("\n")}` : "No project extensions loaded. Add .js files under Assets/Pie/Extensions or configure additional search paths in Pie Settings.");
+${loaded.join("\n")}` : "No project extensions loaded. Add .js/.ts files under Assets/Pie/Extensions or configure additional search paths in Pie Settings.");
         return true;
       }
       if (command === "/init") {
+        const force = rest.includes("--force");
+        const agentsPath = getProjectAgentsPath(host.projectRoot);
+        const existed = projectAgentsFileExists(host.projectRoot);
+        if (existed && !force) {
+          host.emitLocalAssistantMessage(
+            `AGENTS.md already exists at ${agentsPath}. Left untouched to protect your existing project instructions.
+
+Run \`/init --force\` to back it up (*.bak-*) and regenerate it, or \`/memory\` to view it.`
+          );
+          return true;
+        }
+        const backupPath = existed ? backupProjectAgentsFile(host.projectRoot) : null;
         const snapshot = getUnityContextSnapshot(host.projectRoot, host.isEditor);
         const initialAgentsFile = buildInitialProjectAgentsFile(snapshot);
         writeProjectAgentsFile(host.projectRoot, initialAgentsFile);
         const surface = host.buildCurrentAgentSurface();
         host.setAgentSystemPrompt(surface.systemPrompt);
         host.agentSessionController.updateRuntimeContext({ systemPrompt: surface.systemPrompt, tools: surface.tools });
-        host.emitLocalAssistantMessage(`Initialized AGENTS.md at the project root
+        host.emitLocalAssistantMessage(
+          `${backupPath ? `Backed up previous AGENTS.md to ${backupPath}
+` : ""}Initialized AGENTS.md at the project root
 
-${initialAgentsFile}`);
+${initialAgentsFile}`
+        );
+        return true;
+      }
+      if (/^\/[a-z][a-z0-9_-]*$/i.test(command)) {
+        host.emitLocalAssistantMessage(
+          `Unknown command "${command}". Supported local commands: /model, /new, /resume, /tree, /fork, /memory, /skills, /extensions, /init, /self-check, /session-check, /debug-stream.`
+        );
         return true;
       }
       return false;
@@ -57205,6 +57262,7 @@ ${initialAgentsFile}`);
   var _provider = _initialSelection?.provider || "";
   var _modelId = _initialSelection?.modelId || "";
   var _baseUrlOverride = "";
+  var _apiProtocolOverride = "";
   var _runtimeApiKeyOverride = "";
   var _runtimeWebSearchMode = "auto";
   var _verboseLogs = false;
@@ -57236,12 +57294,12 @@ ${initialAgentsFile}`);
     return getActiveResolvedModel()?.apiKey || toolModelRuntime.getRuntimeApiKeyFor(_provider, _modelId);
   }
   function resolveModelWithRuntimeOverrides(provider, modelId) {
-    const resolved = resolveConfiguredModel(bridge, provider, modelId, { allowMissingApiKey: !!_runtimeApiKeyOverride });
-    const baseUrl = _baseUrlOverride.trim();
-    const base = resolved || createRuntimeConfiguredModel(provider, modelId, baseUrl);
-    if (!base) return null;
-    const modelWithBaseUrl = baseUrl ? { ...base.model, baseUrl } : base.model;
-    return { ...base, model: applyRuntimeWebSearchOverride(modelWithBaseUrl, _runtimeWebSearchMode) };
+    return resolveUnityModelWithOverrides(bridge, provider, modelId, {
+      baseUrlOverride: _baseUrlOverride,
+      apiProtocolOverride: _apiProtocolOverride,
+      hasRuntimeApiKeyOverride: !!_runtimeApiKeyOverride,
+      webSearchMode: _runtimeWebSearchMode
+    });
   }
   var { webSearchTool, webFetchTool, webResearchTool } = createUnityWebTools({
     getActiveModel,
@@ -57567,11 +57625,24 @@ ${initialAgentsFile}`);
     return runtimeChat.emitError(message, overrides);
   }
   async function applyModelSelection(provider, modelId) {
+    const configured = resolveConfiguredModel(bridge, provider, modelId, { allowMissingApiKey: !!_runtimeApiKeyOverride });
+    if (configured) {
+      _baseUrlOverride = "";
+      _apiProtocolOverride = "";
+    }
     const resolved = resolveModelWithRuntimeOverrides(provider, modelId);
     _provider = provider;
     _modelId = modelId;
     agent.setModel(resolved?.model || createUnconfiguredModel());
     rebuildAgentSurface();
+    bridge.sendToUnity("config_applied", {
+      provider: _provider,
+      model: _modelId,
+      modelId: _modelId,
+      baseUrl: _baseUrlOverride,
+      apiProtocol: _apiProtocolOverride || "auto",
+      verboseLogs: _verboseLogs
+    });
     await persistCurrentSession();
   }
   function applyModelSelectionSync(provider, modelId) {
@@ -57688,7 +57759,7 @@ ${initialAgentsFile}`);
       _verboseLogs = value;
       globalThis.__pieVerboseLogs = _verboseLogs;
     },
-    setModelSelection: (provider, modelId, apiKey, baseUrl) => {
+    setModelSelection: (provider, modelId, apiKey, baseUrl, apiProtocol) => {
       const nextProvider = provider !== void 0 ? String(provider || "") : _provider;
       const nextModelId = modelId !== void 0 ? String(modelId || "") : _modelId;
       if (apiKey !== void 0) {
@@ -57696,6 +57767,7 @@ ${initialAgentsFile}`);
         toolModelRuntime.setRuntimeCredential(nextProvider, nextModelId, _runtimeApiKeyOverride);
       }
       if (baseUrl !== void 0) _baseUrlOverride = String(baseUrl || "");
+      if (apiProtocol !== void 0) _apiProtocolOverride = String(apiProtocol || "");
       _provider = nextProvider;
       _modelId = nextModelId;
     },

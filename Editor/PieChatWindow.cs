@@ -67,11 +67,16 @@ namespace Pie.Editor
         private const string PREF_AUTO_RESUME  = "Pie_AutoResume";
         private const string PREF_WEB_SEARCH_MODE = "Pie_WebSearchMode";
         private const string PREF_AUTO_RESEND = "Pie_AutoResendInterrupted";
+        private const string PREF_THINKING_LEVEL = "Pie_ThinkingLevel";
+        private const string PREF_API_PROTOCOL = "Pie_ApiProtocol";
+        private const string PREF_CONFIRMATION_POLICY = "Pie_EditorConfirmationPolicy";
 
         private string _apiKey    = "";
         private string _provider  = "openai";
         private string _model     = "gpt-4.1-mini";
         private string _thinkingLevel = "off";
+        private string _apiProtocol = "auto";
+        private string _confirmationPolicy = "allow";
         private List<string> _queuedMessages = new List<string>();
         private List<(string provider, string modelId, string displayName, string baseUrl, string apiKey)> _availableModels
             = new List<(string, string, string, string, string)>();
@@ -110,6 +115,7 @@ namespace Pie.Editor
             public string provider;
             public string model;
             public string baseUrl;
+            public string apiProtocol;
             public bool verboseLogs;
         }
 
@@ -449,6 +455,15 @@ namespace Pie.Editor
             _autoResume = EditorPrefs.GetBool(PREF_AUTO_RESUME, true);
             _webSearchMode = EditorPrefs.GetString(PREF_WEB_SEARCH_MODE, "auto");
             _autoResendInterrupted = EditorPrefs.GetBool(PREF_AUTO_RESEND, false);
+            _thinkingLevel = EditorPrefs.GetString(PREF_THINKING_LEVEL, "off");
+            _apiProtocol = EditorPrefs.GetString(PREF_API_PROTOCOL, "auto");
+            var rawPolicy = EditorPrefs.HasKey(PREF_CONFIRMATION_POLICY)
+                ? EditorPrefs.GetString(PREF_CONFIRMATION_POLICY, "allow")
+                : "allow";
+            _confirmationPolicy = PieBridge.NormalizeEditorConfirmationPolicy(rawPolicy);
+            if (EditorPrefs.HasKey(PREF_CONFIRMATION_POLICY) && _confirmationPolicy != rawPolicy)
+                EditorPrefs.SetString(PREF_CONFIRMATION_POLICY, _confirmationPolicy);
+            PieBridge.EditorConfirmationPolicy = _confirmationPolicy;
             PieDiagnostics.CurrentLevel = _verboseLogs ? PieLogLevel.Verbose : PieLogLevel.Info;
             AssemblyReloadEvents.beforeAssemblyReload -= HandleBeforeAssemblyReload;
             AssemblyReloadEvents.beforeAssemblyReload += HandleBeforeAssemblyReload;
@@ -1060,7 +1075,7 @@ namespace Pie.Editor
             var thinkingValues = new[] { "off", "minimal", "low", "medium", "high", "xhigh" };
             var thinkingIndex = Math.Max(0, Array.IndexOf(thinkingValues, _thinkingLevel));
             var newThinkingIndex = EditorGUILayout.Popup(thinkingIndex, thinkingLabels, GUILayout.Width(55));
-            if (newThinkingIndex != thinkingIndex) { _thinkingLevel = thinkingValues[newThinkingIndex]; PushSettings(); }
+            if (newThinkingIndex != thinkingIndex) { _thinkingLevel = thinkingValues[newThinkingIndex]; EditorPrefs.SetString(PREF_THINKING_LEVEL, _thinkingLevel); PushSettings(); }
 
             var wsLabels = new[] { "Search:Auto", "Search:On", "Search:Off" };
             var wsValues = new[] { "auto", "responses", "off" };
@@ -1073,6 +1088,33 @@ namespace Pie.Editor
             EditorGUILayout.LabelField("Base URL", GUILayout.Width(60));
             var newBaseUrl = EditorGUILayout.TextField(_baseUrl);
             if (newBaseUrl != _baseUrl) { _baseUrl = newBaseUrl; EditorPrefs.SetString(PREF_BASE_URL, _baseUrl); PushSettings(); }
+            var protoLabels = new[] { "Auto (Profile)", "OpenAI Chat", "OpenAI Responses", "Anthropic" };
+            var protoValues = new[] { "auto", "openai-completions", "openai-responses", "anthropic-messages" };
+            var protoIndex = Math.Max(0, Array.IndexOf(protoValues, _apiProtocol));
+            var newProtoIndex = EditorGUILayout.Popup(protoIndex, protoLabels, GUILayout.Width(130));
+            if (newProtoIndex != protoIndex) { _apiProtocol = protoValues[newProtoIndex]; EditorPrefs.SetString(PREF_API_PROTOCOL, _apiProtocol); PushSettings(); }
+            EditorGUILayout.EndHorizontal();
+
+            EditorGUILayout.BeginHorizontal();
+            EditorGUILayout.LabelField("Policy", GUILayout.Width(60));
+            var activeRunner = PieRunner.ActiveRunner;
+            using (new EditorGUI.DisabledScope(activeRunner != null))
+            {
+                var policyLabels = new[] { "Allow (YOLO)", "Confirm", "Deny" };
+                var policyValues = new[] { "allow", "confirm", "deny" };
+                var policyIndex = Math.Max(0, Array.IndexOf(policyValues, _confirmationPolicy));
+                var newPolicyIndex = EditorGUILayout.Popup(policyIndex, policyLabels, GUILayout.Width(105));
+                if (newPolicyIndex != policyIndex)
+                {
+                    _confirmationPolicy = policyValues[newPolicyIndex];
+                    EditorPrefs.SetString(PREF_CONFIRMATION_POLICY, _confirmationPolicy);
+                    PieBridge.EditorConfirmationPolicy = _confirmationPolicy;
+                }
+            }
+            if (activeRunner != null)
+            {
+                EditorGUILayout.LabelField("(overridden by active PieRunner)", EditorStyles.miniLabel);
+            }
             EditorGUILayout.EndHorizontal();
 
             var newVerboseLogs = EditorGUILayout.ToggleLeft("Verbose Logs", _verboseLogs);
@@ -2206,11 +2248,25 @@ namespace Pie.Editor
             _configAppliedVersion += 1;
             var payload = JsonUtility.FromJson<ConfigAppliedPayload>(json ?? "{}") ?? new ConfigAppliedPayload();
             if (!string.IsNullOrEmpty(payload.provider))
+            {
                 _provider = payload.provider;
+                EditorPrefs.SetString(PREF_PROVIDER, _provider);
+            }
             if (!string.IsNullOrEmpty(payload.model))
+            {
                 _model = payload.model;
+                EditorPrefs.SetString(PREF_MODEL, _model);
+            }
             if (payload.baseUrl != null)
+            {
                 _baseUrl = payload.baseUrl;
+                EditorPrefs.SetString(PREF_BASE_URL, _baseUrl);
+            }
+            if (!string.IsNullOrEmpty(payload.apiProtocol))
+            {
+                _apiProtocol = payload.apiProtocol;
+                EditorPrefs.SetString(PREF_API_PROTOCOL, _apiProtocol);
+            }
             _verboseLogs = payload.verboseLogs;
             _statusText = "Config applied";
         }
@@ -3067,6 +3123,8 @@ namespace Pie.Editor
                 provider = _provider,
                 model = _model,
                 baseUrl = _baseUrl,
+                apiProtocol = _apiProtocol ?? "auto",
+                thinkingLevel = _thinkingLevel ?? "off",
                 webSearchMode = _webSearchMode ?? "auto",
                 verboseLogs = _verboseLogs,
             });
@@ -3959,6 +4017,8 @@ namespace Pie.Editor
             public string provider;
             public string model;
             public string baseUrl;
+            public string apiProtocol;
+            public string thinkingLevel;
             public string webSearchMode;
             public bool verboseLogs;
         }

@@ -73,6 +73,22 @@ namespace Pie
         // Singleton so JS can call back via CS.Pie.PieBridge.Instance
         public static PieBridge Instance { get; private set; }
         public static string LastInitializationError { get; private set; }
+        private static string _editorConfirmationPolicy = "allow";
+        // Editor Chat confirmation posture when no scene PieRunner.ActiveRunner overrides it.
+        // Normalizes valid values; invalid explicit values fail conservatively to "confirm".
+        public static string EditorConfirmationPolicy
+        {
+            get => _editorConfirmationPolicy;
+            set => _editorConfirmationPolicy = NormalizeEditorConfirmationPolicy(value);
+        }
+
+        public static string NormalizeEditorConfirmationPolicy(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "allow";
+            var normalized = raw.Trim().ToLowerInvariant();
+            if (normalized == "allow" || normalized == "confirm" || normalized == "deny") return normalized;
+            return "confirm";
+        }
 
         // ─────────────────────────────────────────────────────────────────────
         // Public API
@@ -660,7 +676,9 @@ namespace Pie
 
         getRuntimePolicy: function() {{
             var runner = CS.Pie.PieRunner.ActiveRunner;
-            return runner ? JSON.parse(runner.GetRuntimePolicyJson()) : {{ mode: 'normal', confirmationPolicy: 'allow', yoloMode: true }};
+            if (runner) return JSON.parse(runner.GetRuntimePolicyJson());
+            var policy = String(CS.Pie.PieBridge.EditorConfirmationPolicy || 'allow');
+            return {{ mode: 'normal', confirmationPolicy: policy, yoloMode: policy === 'allow' }};
         }},
 
         getProjectRoot: function() {{
