@@ -239,6 +239,20 @@ namespace Pie.Editor
             return BuildDevChatStateJson(window);
         }
 
+        /// <summary>
+        /// Reconnect an already-open Pie Chat window (e.g. when exiting Play Mode)
+        /// without forcing the window open when the developer never opened it, and
+        /// preserve any active session recovery snapshot first.
+        /// </summary>
+        internal static void DevRpcReconnectIfOpen()
+        {
+            if (_currentWindow == null)
+                return;
+            _currentWindow.SaveRecoverySnapshotIfNeeded();
+            _currentWindow.ConnectBridge();
+            _currentWindow.Repaint();
+        }
+
         internal static string DevRpcSetConfig(string argsJson)
         {
             var window = EnsureWindow();
@@ -828,17 +842,22 @@ namespace Pie.Editor
             _presentationBubbles.Clear();
             _activePresentationItemId = "";
 
-            _bridge = new PieBridge();
-            _bridge.OnJsEvent += HandleJsEvent;
-
-            var ok = _bridge.Initialize();
+            _bridge = PieBridge.AcquireShared();
+            var ok = _bridge != null && _bridge.IsInitialized;
             if (!ok)
             {
-                PieDiagnostics.Error($"Bridge init failed: {_bridge.LastError}");
-                AddSystemMessage($"⚠ Bridge failed: {_bridge.LastError}");
+                var err = _bridge?.LastError ?? PieBridge.LastInitializationError ?? "Bridge init failed";
+                if (_bridge != null)
+                {
+                    PieBridge.ReleaseShared(_bridge);
+                    _bridge = null;
+                }
+                PieDiagnostics.Error($"Bridge init failed: {err}");
+                AddSystemMessage($"⚠ Bridge failed: {err}");
             }
             else
             {
+                _bridge.OnJsEvent += HandleJsEvent;
                 // Push saved settings to JS
                 PushSettings();
                 _bridge.SendToJs("list_skills", "{}");
@@ -895,7 +914,7 @@ namespace Pie.Editor
             _sessionListRequestId = null;
             if (_bridge == null) return;
             _bridge.OnJsEvent -= HandleJsEvent;
-            _bridge.Dispose();
+            PieBridge.ReleaseShared(_bridge);
             _bridge = null;
         }
 

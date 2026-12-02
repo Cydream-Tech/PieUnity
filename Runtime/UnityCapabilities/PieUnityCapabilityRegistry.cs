@@ -402,6 +402,15 @@ namespace Pie
                     return false;
                 }
 
+                if (!ValidateParameters(registration.Descriptor?.parameters, argsJson, out var validationError))
+                {
+                    handlerInvoked = true;
+                    resultJson = "null";
+                    error = validationError;
+                    PieDiagnostics.Warning($"[PieUnityCapabilityRegistry] {kind} {name} rejected: {validationError}");
+                    return false;
+                }
+
                 try
                 {
                     handlerInvoked = true;
@@ -656,6 +665,338 @@ namespace Pie
             if (RuntimeHostDiagnostics.Count > 32)
                 RuntimeHostDiagnostics.RemoveRange(0, RuntimeHostDiagnostics.Count - 32);
             PieDiagnostics.Warning($"[PieUnityCapabilityRegistry] {message}");
+        }
+
+        internal static bool ValidateParameters(
+            PieUnityParameterDescriptor[] parameters,
+            string argsJson,
+            out string error)
+        {
+            error = "";
+            if (parameters == null || parameters.Length == 0)
+                return true;
+
+            if (!TryReadTopLevelJsonTypes(argsJson, out var fieldTypes, out var parseError))
+            {
+                error = parseError;
+                return false;
+            }
+
+            for (var i = 0; i < parameters.Length; i++)
+            {
+                var param = parameters[i];
+                if (param == null || string.IsNullOrWhiteSpace(param.name))
+                    continue;
+
+                var expected = (param.type ?? "").Trim().ToLowerInvariant();
+                var hasValue = fieldTypes.TryGetValue(param.name, out var actualType);
+                if (!hasValue)
+                {
+                    if (param.required)
+                    {
+                        error = $"Invalid parameter '{param.name}': required parameter is missing.";
+                        return false;
+                    }
+                    continue;
+                }
+                if (string.Equals(actualType, "null", StringComparison.Ordinal))
+                {
+                    if (param.required && !string.Equals(expected, "any", StringComparison.Ordinal))
+                    {
+                        error = $"Invalid parameter '{param.name}': required parameter is missing.";
+                        return false;
+                    }
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(expected) || string.Equals(expected, "any", StringComparison.Ordinal))
+                    continue;
+
+                var ok = expected.EndsWith("[]", StringComparison.Ordinal)
+                    ? string.Equals(actualType, "array", StringComparison.Ordinal)
+                    : expected switch
+                    {
+                        "string" => string.Equals(actualType, "string", StringComparison.Ordinal),
+                        "integer" => string.Equals(actualType, "integer", StringComparison.Ordinal),
+                        "number" => string.Equals(actualType, "integer", StringComparison.Ordinal) || string.Equals(actualType, "number", StringComparison.Ordinal),
+                        "boolean" => string.Equals(actualType, "boolean", StringComparison.Ordinal),
+                        "object" => string.Equals(actualType, "object", StringComparison.Ordinal),
+                        "array" => string.Equals(actualType, "array", StringComparison.Ordinal),
+                        _ => true,
+                    };
+                if (!ok)
+                {
+                    error = $"Invalid parameter '{param.name}': expected {expected}, got {actualType}.";
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool TryReadTopLevelJsonTypes(
+            string json,
+            out Dictionary<string, string> fieldTypes,
+            out string error)
+        {
+            fieldTypes = new Dictionary<string, string>(StringComparer.Ordinal);
+            error = "";
+            if (string.IsNullOrWhiteSpace(json))
+                return true;
+
+            var s = json;
+            var i = 0;
+            SkipJsonWs(s, ref i);
+            if (i >= s.Length || s[i] != '{')
+            {
+                error = "Invalid arguments: expected a JSON object.";
+                return false;
+            }
+            i++;
+            SkipJsonWs(s, ref i);
+            if (i < s.Length && s[i] == '}')
+            {
+                i++;
+                SkipJsonWs(s, ref i);
+                if (i == s.Length) return true;
+                error = "Invalid arguments: unexpected trailing content after JSON object.";
+                return false;
+            }
+
+            while (i < s.Length)
+            {
+                SkipJsonWs(s, ref i);
+                if (!TryReadJsonString(s, ref i, out var key))
+                {
+                    error = "Invalid arguments: malformed JSON object key.";
+                    return false;
+                }
+                SkipJsonWs(s, ref i);
+                if (i >= s.Length || s[i] != ':')
+                {
+                    error = "Invalid arguments: expected ':' after JSON object key.";
+                    return false;
+                }
+                i++;
+                SkipJsonWs(s, ref i);
+                if (!TrySkipAndClassifyJsonValue(s, ref i, 0, out var valueType))
+                {
+                    error = $"Invalid arguments: malformed JSON value for '{key}'.";
+                    return false;
+                }
+                fieldTypes[key] = valueType;
+                SkipJsonWs(s, ref i);
+                if (i >= s.Length)
+                {
+                    error = "Invalid arguments: unterminated JSON object.";
+                    return false;
+                }
+                if (s[i] == '}')
+                {
+                    i++;
+                    SkipJsonWs(s, ref i);
+                    if (i == s.Length) return true;
+                    error = "Invalid arguments: unexpected trailing content after JSON object.";
+                    return false;
+                }
+                if (s[i] != ',')
+                {
+                    error = "Invalid arguments: expected ',' or '}' in JSON object.";
+                    return false;
+                }
+                i++;
+            }
+
+            error = "Invalid arguments: unterminated JSON object.";
+            return false;
+        }
+
+        private static void SkipJsonWs(string s, ref int i)
+        {
+            while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n'))
+                i++;
+        }
+
+        private static bool TryReadJsonString(string s, ref int i, out string value)
+        {
+            value = "";
+            if (i >= s.Length || s[i] != '"')
+                return false;
+            i++;
+            var sb = new System.Text.StringBuilder();
+            while (i < s.Length)
+            {
+                var c = s[i++];
+                if (c == '"')
+                {
+                    value = sb.ToString();
+                    return true;
+                }
+                if (c == '\\')
+                {
+                    if (i >= s.Length) return false;
+                    var esc = s[i++];
+                    switch (esc)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                            if (i + 4 > s.Length) return false;
+                            if (!IsAsciiHexDigit(s[i]) || !IsAsciiHexDigit(s[i + 1]) || !IsAsciiHexDigit(s[i + 2]) || !IsAsciiHexDigit(s[i + 3]))
+                                return false;
+                            var code = Convert.ToInt32(s.Substring(i, 4), 16);
+                            sb.Append((char)code);
+                            i += 4;
+                            break;
+                        default:
+                            return false;
+                    }
+                    continue;
+                }
+                if (c < 0x20) return false;
+                sb.Append(c);
+            }
+            return false;
+        }
+
+        private static bool IsAsciiHexDigit(char c)
+        {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        }
+
+        private const int MaxJsonValidationDepth = 32;
+
+        private static bool TrySkipAndClassifyJsonValue(string s, ref int i, int depth, out string valueType)
+        {
+            valueType = "";
+            if (depth > MaxJsonValidationDepth || i >= s.Length)
+                return false;
+
+            var c = s[i];
+            if (c == '"')
+            {
+                if (!TryReadJsonString(s, ref i, out _)) return false;
+                valueType = "string";
+                return true;
+            }
+            if (c == '{')
+            {
+                if (!TrySkipJsonObject(s, ref i, depth + 1)) return false;
+                valueType = "object";
+                return true;
+            }
+            if (c == '[')
+            {
+                if (!TrySkipJsonArray(s, ref i, depth + 1)) return false;
+                valueType = "array";
+                return true;
+            }
+            if (s.Length - i >= 4 && string.CompareOrdinal(s, i, "true", 0, 4) == 0)
+            {
+                i += 4;
+                valueType = "boolean";
+                return true;
+            }
+            if (s.Length - i >= 5 && string.CompareOrdinal(s, i, "false", 0, 5) == 0)
+            {
+                i += 5;
+                valueType = "boolean";
+                return true;
+            }
+            if (s.Length - i >= 4 && string.CompareOrdinal(s, i, "null", 0, 4) == 0)
+            {
+                i += 4;
+                valueType = "null";
+                return true;
+            }
+            if (c == '-' || (c >= '0' && c <= '9'))
+            {
+                var start = i;
+                if (s[i] == '-') i++;
+                if (i >= s.Length || s[i] < '0' || s[i] > '9') return false;
+                if (s[i] == '0') i++;
+                else while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+
+                var isFloat = false;
+                if (i < s.Length && s[i] == '.')
+                {
+                    isFloat = true;
+                    i++;
+                    if (i >= s.Length || s[i] < '0' || s[i] > '9') return false;
+                    while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+                }
+                if (i < s.Length && (s[i] == 'e' || s[i] == 'E'))
+                {
+                    isFloat = true;
+                    i++;
+                    if (i < s.Length && (s[i] == '+' || s[i] == '-')) i++;
+                    if (i >= s.Length || s[i] < '0' || s[i] > '9') return false;
+                    while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+                }
+                if (i == start) return false;
+                valueType = isFloat ? "number" : "integer";
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TrySkipJsonObject(string s, ref int i, int depth)
+        {
+            if (depth > MaxJsonValidationDepth || i >= s.Length || s[i] != '{')
+                return false;
+            i++;
+            SkipJsonWs(s, ref i);
+            if (i < s.Length && s[i] == '}')
+            {
+                i++;
+                return true;
+            }
+            while (i < s.Length)
+            {
+                SkipJsonWs(s, ref i);
+                if (!TryReadJsonString(s, ref i, out _)) return false;
+                SkipJsonWs(s, ref i);
+                if (i >= s.Length || s[i] != ':') return false;
+                i++;
+                SkipJsonWs(s, ref i);
+                if (!TrySkipAndClassifyJsonValue(s, ref i, depth, out _)) return false;
+                SkipJsonWs(s, ref i);
+                if (i >= s.Length) return false;
+                if (s[i] == '}') { i++; return true; }
+                if (s[i] != ',') return false;
+                i++;
+            }
+            return false;
+        }
+
+        private static bool TrySkipJsonArray(string s, ref int i, int depth)
+        {
+            if (depth > MaxJsonValidationDepth || i >= s.Length || s[i] != '[')
+                return false;
+            i++;
+            SkipJsonWs(s, ref i);
+            if (i < s.Length && s[i] == ']')
+            {
+                i++;
+                return true;
+            }
+            while (i < s.Length)
+            {
+                SkipJsonWs(s, ref i);
+                if (!TrySkipAndClassifyJsonValue(s, ref i, depth, out _)) return false;
+                SkipJsonWs(s, ref i);
+                if (i >= s.Length) return false;
+                if (s[i] == ']') { i++; return true; }
+                if (s[i] != ',') return false;
+                i++;
+            }
+            return false;
         }
 
         private static string DeriveProjectName(string projectPath)

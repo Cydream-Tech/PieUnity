@@ -18,6 +18,7 @@ namespace Pie
         /// layers through puerts-fs in THIS player.</summary>
         internal string LastSkillsListJson { get; private set; } = "";
         private PieBridge _bridge;
+        private bool _callerTickActive;
         // RPC retains the latest visible answer; delta comparison is per response.
         private string _lastAssistantText = "";
         private string _assistantDeltaText = "";
@@ -79,11 +80,25 @@ namespace Pie
             }
         }
 
+        private void OnEnable()
+        {
+            if (_bridge != null && !_callerTickActive)
+            {
+                PieBridge.SetCallerTickActive(_bridge, true);
+                _callerTickActive = true;
+            }
+        }
+
         private void OnDisable()
         {
             _bridge?.TickPerformance.SetEnabled(false);
             CancelConfirmations();
             if (_bridge?.IsInitialized == true) _bridge.SendToJs("abort", "{}");
+            if (_bridge != null && _callerTickActive)
+            {
+                PieBridge.SetCallerTickActive(_bridge, false);
+                _callerTickActive = false;
+            }
         }
 
         public PieBridge Bridge => _bridge;
@@ -192,21 +207,31 @@ namespace Pie
 
         private bool InitializeBridge()
         {
-            _bridge = new PieBridge();
-            _bridge.OnJsEvent += HandleJsEvent;
-
+            // Acquire a lease on the shared PieBridge so independent PieAgents
+            // survive PieRunner startup/teardown, while transferring Tick() driving
+            // to MonoBehaviour.Update (zero double-ticking).
             var projectRoot = string.IsNullOrWhiteSpace(_projectRootOverride)
                 ? null
                 : _projectRootOverride;
 
-            if (!_bridge.Initialize(projectRoot, _settingsOverride))
+            var driveFromUpdate = isActiveAndEnabled;
+            _bridge = PieBridge.AcquireShared(projectRoot, _settingsOverride, drivenByCallerUpdate: driveFromUpdate);
+            if (_bridge == null || !_bridge.IsInitialized)
             {
-                var err = _bridge.LastError ?? "Bridge init failed";
+                var err = _bridge?.LastError ?? PieBridge.LastInitializationError ?? "Bridge init failed";
+                if (_bridge != null)
+                {
+                    PieBridge.ReleaseShared(_bridge, wasDrivenByCallerUpdate: driveFromUpdate);
+                    _bridge = null;
+                }
+                _callerTickActive = false;
                 PieDiagnostics.Error($"[PieRunner] {err}");
                 OnError?.Invoke(err);
                 return false;
             }
 
+            _callerTickActive = driveFromUpdate;
+            _bridge.OnJsEvent += HandleJsEvent;
             return true;
         }
 
@@ -256,13 +281,17 @@ namespace Pie
 #if UNITY_EDITOR
             PieUnityCapabilitiesBootstrap.InitializeEditor();
 #else
-            PieDevRpcServer.Stop();
+            // Stop only the DevRpc listener here; shared HTTP/File transport
+            // cancellation belongs to the final PieBridge lease disposal so
+            // surviving PieAgent/PieDecider instances keep their in-flight streams.
+            PieDevRpcServer.Stop(cancelSharedTransports: false);
             PieHostBridge.Unregister("pie.dev_rpc");
             PieHostBridge.Unregister("pie.host_bridge");
 #endif
             if (_bridge == null) return;
             _bridge.OnJsEvent -= HandleJsEvent;
-            _bridge.Dispose();
+            PieBridge.ReleaseShared(_bridge, wasDrivenByCallerUpdate: _callerTickActive);
+            _callerTickActive = false;
             _bridge = null;
         }
 
@@ -935,7 +964,8 @@ namespace Pie
             if (_bridge != null)
             {
                 _bridge.OnJsEvent -= HandleJsEvent;
-                _bridge.Dispose();
+                PieBridge.ReleaseShared(_bridge, wasDrivenByCallerUpdate: _callerTickActive);
+                _callerTickActive = false;
                 _bridge = null;
             }
 

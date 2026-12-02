@@ -3,12 +3,15 @@
 import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { formatAgentOutput } from "./agent-output.mjs";
 
 const REGISTRY_DIR = path.join(homedir(), ".pie-unity", "instances");
 const DEFAULT_WAIT_MS = 600;
 const DEFAULT_RETRIES = 30;
+const DEFAULT_PROBE_TIMEOUT_MS = 15_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+const SAFE_READ_TOOLS = new Set(["unity_scene_query", "unity_scene_object_inspect", "unity_log_read", "unity_screenshot", "behavior_tree_status"]);
 const ACTIVE_INSTANCE_MAX_AGE_SEC = 120;
 const EXPECTED_SKILL_PROTOCOL_VERSION = "pie-unity-rpc/2";
 const KNOWN_FLAGS = new Set(["project", "instance", "port", "namespace", "name", "data", "tool", "method", "file", "probe", "token", "retries", "waitMs", "configSettleMs", "json", "full", "help"]);
@@ -346,7 +349,7 @@ export async function selectInstanceForCapability(instances, flags, kind, name) 
 	const hasExplicitSelector = Boolean(flags.project || flags.instance || flags.port);
 	if (hasExplicitSelector) {
 		const instance = await selectReadyInstance(activeInstances, flags);
-		const manifest = await fetchManifestForInstance(instance, flags, { name, retries: 1 });
+		const manifest = await fetchManifestForInstance(instance, flags, { name, retries: 2 });
 		if (name && !manifestHasCapability(manifest, kind, name)) {
 			throw buildSelectionError(
 				"PIE_UNITY_CAPABILITY_NOT_FOUND",
@@ -359,7 +362,7 @@ export async function selectInstanceForCapability(instances, flags, kind, name) 
 		return { instance, manifest };
 	}
 
-	const manifests = await fetchCandidateManifests(activeInstances, flags, { name, retries: 1 });
+	const manifests = await fetchCandidateManifests(activeInstances, flags, { name, retries: 2 });
 	const matching = manifests.filter((entry) => manifestHasCapability(entry.manifest, kind, name));
 
 	if (matching.length === 1) {
@@ -412,23 +415,38 @@ export async function selectInstanceForCapability(instances, flags, kind, name) 
 
 export async function requestJson(url, init = {}, options = {}) {
 	const waitMs = Number(options.waitMs || DEFAULT_WAIT_MS);
+	const method = String(init?.method || "GET").toUpperCase();
+	const allowErrorReplay = options.retryOnError !== undefined ? Boolean(options.retryOnError) : method === "GET";
+	const timeoutMs = Number(options.timeoutMs || (method === "GET" ? DEFAULT_PROBE_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS));
 	let retries = Number(options.retries || DEFAULT_RETRIES);
 	let token = String(options.token || "");
-	let tokenRefreshAttempted = false;
+	let tokenRefreshAttempts = 0;
 	let lastError;
 	for (let attempt = 0; attempt < retries; attempt += 1) {
+		const controller = typeof AbortController === "function" && Number.isFinite(timeoutMs) && timeoutMs > 0
+			? new AbortController()
+			: null;
+		const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+		timer?.unref?.();
 		try {
-			const requestInit = withPieToken(init, token);
+			const requestInit = withPieToken(
+				controller && !init?.signal ? { ...init, signal: controller.signal } : init,
+				token,
+			);
 			const response = await fetch(url, requestInit);
 			const text = await response.text();
 			const json = text ? JSON.parse(text) : {};
 
 			if (!response.ok) {
 				if (isRpcUnauthorized(response, json)
-					&& !tokenRefreshAttempted
+					&& tokenRefreshAttempts < 2
 					&& typeof options.refreshToken === "function") {
-					tokenRefreshAttempted = true;
-					const nextToken = String(options.refreshToken(token) || "");
+					tokenRefreshAttempts += 1;
+					let nextToken = String(options.refreshToken(token) || "");
+					if (!nextToken && tokenRefreshAttempts === 1) {
+						await sleep(Math.min(waitMs, 300));
+						nextToken = String(options.refreshToken(token) || "");
+					}
 					if (nextToken && nextToken !== token) {
 						token = nextToken;
 						options.token = nextToken;
@@ -439,11 +457,21 @@ export async function requestJson(url, init = {}, options = {}) {
 						continue;
 					}
 				}
-				throw new Error(`HTTP ${response.status}: ${text}`);
+				const err = new Error(`HTTP ${response.status}: ${text}`);
+				// 503 explicitly signals pre-dispatch unavailability (not executed);
+				// 4xx client errors (400/404/405) are deterministic and never retried.
+				err.retryable = response.status === 503;
+				throw err;
+			}
+
+			// Never replay an already-succeeded mutation just because the server
+			// attached an availability notice (e.g. an edit triggered asset import).
+			if (json?.ok === true) {
+				return json;
 			}
 
 			const unavailable = extractAvailability(json);
-			if (unavailable) {
+			if (unavailable && (allowErrorReplay || json?.ok === false)) {
 				lastError = new Error(unavailable.message || "pie-unity temporarily unavailable");
 				if (attempt < retries - 1) {
 					await sleep(waitMs);
@@ -453,9 +481,23 @@ export async function requestJson(url, init = {}, options = {}) {
 
 			return json;
 		} catch (error) {
-			lastError = error;
-			if (attempt >= retries - 1) break;
+			const aborted = controller?.signal?.aborted === true;
+			const finalError = aborted
+				? Object.assign(
+					new Error(
+						allowErrorReplay
+							? `Request timed out after ${timeoutMs}ms`
+							: `Request timed out after ${timeoutMs}ms (outcome unknown; refusing automatic replay of mutation)`,
+					),
+					{ code: "REQUEST_TIMEOUT", outcomeUnknown: !allowErrorReplay },
+				)
+				: error;
+			lastError = finalError;
+			const canRetry = finalError?.retryable === true || (allowErrorReplay && finalError?.retryable !== false);
+			if (!canRetry || attempt >= retries - 1) break;
 			await sleep(waitMs);
+		} finally {
+			if (timer) clearTimeout(timer);
 		}
 	}
 	throw lastError || new Error("Request failed");
@@ -466,10 +508,21 @@ function isRpcUnauthorized(response, json) {
 }
 
 function buildTokenRefresh(flags, instance) {
+	// Respect explicit --token overrides: never silently swap a caller-supplied
+	// credential with a different token from the local registry.
+	if (flags && Object.hasOwn(flags, "token")) {
+		return null;
+	}
 	return (currentToken) => {
-		const latest = findMatchingInstance(loadRegistry(), flags, instance);
+		const latest = findMatchingInstance(getActiveInstances(loadRegistry()), flags, instance);
 		const nextToken = String(latest?.token || "");
-		return nextToken && nextToken !== currentToken ? nextToken : "";
+		if (nextToken && nextToken !== currentToken) {
+			if (instance && typeof instance === "object") {
+				instance.token = nextToken;
+			}
+			return nextToken;
+		}
+		return "";
 	};
 }
 
@@ -517,14 +570,17 @@ export async function runCli(argv = process.argv) {
 				const runtimePaths = extractRuntimeCallPaths(content);
 				if (runtimePaths.length > 0) {
 					const probeScript = `export async function run(ctx, args) { const out = {}; for (const p of args.paths) { try { out[p] = Boolean(await ctx.runtime.has(p)); } catch (e) { out[p] = "error:" + String(e && e.message || e).slice(0, 60); } } return out; }`;
-					const selection = flags.instance || flags.project;
-				const extra = selection ? (flags.instance ? ["--instance", flags.instance] : ["--project", flags.project]) : [];
+					const extra = [];
+					if (flags.instance) extra.push("--instance", String(flags.instance));
+					else if (flags.project) extra.push("--project", String(flags.project));
+					if (flags.port) extra.push("--port", String(flags.port));
+					if (flags.token) extra.push("--token", String(flags.token));
 					const child = await import("node:child_process");
 					const { promisify } = await import("node:util");
 					const execFile = promisify(child.execFile);
 					const payload = JSON.stringify({ script: probeScript, args: { paths: runtimePaths }, totalTimeoutMs: 30000, perStepTimeoutMs: 10000, maxFrames: 600 });
 					try {
-						const { stdout } = await execFile(process.execPath, [fileURLToPath(import.meta.url), "script-run", ...extra.map((v) => String(v)), "--data", payload, "--json"], { timeout: 60000, maxBuffer: 4e6 });
+						const { stdout } = await execFile(process.execPath, [fileURLToPath(import.meta.url), "script-run", ...extra, "--data", payload, "--json"], { timeout: 60000, maxBuffer: 4e6 });
 						const parsed = JSON.parse(stdout);
 						const probed = parsed?.result?.result ?? {};
 						probes = runtimePaths.map((p) => ({ runtimePath: p, resolvable: probed[p] === true }));
@@ -619,10 +675,21 @@ export async function runCli(argv = process.argv) {
 async function runToolCommand(flags, name) {
 	const { instance, manifest } = await selectInstanceForCapability(loadRegistry(), flags, "tool", name);
 	const baseUrl = `http://127.0.0.1:${instance.port}`;
-	const requestOptions = { ...flags, token: String(flags.token || instance.token || ""), refreshToken: buildTokenRefresh(flags, instance) };
+	const parsed = parseData(flags.data);
+	const isLongScript = name === "unity_script_run" || name === "game_use_run";
+	const timeoutMs = isLongScript
+		? Math.max(DEFAULT_REQUEST_TIMEOUT_MS, Number(parsed?.totalTimeoutMs || 30_000) + 15_000)
+		: DEFAULT_REQUEST_TIMEOUT_MS;
+	const requestOptions = {
+		...flags,
+		token: String(flags.token || instance.token || ""),
+		refreshToken: buildTokenRefresh(flags, instance),
+		retryOnError: SAFE_READ_TOOLS.has(name),
+		timeoutMs,
+	};
 	requireToken(requestOptions, instance);
 	const response = attachProtocolWarning(
-		normalizeEnvelope(await requestJson(`${baseUrl}/tool/${encodeURIComponent(name)}`, postJson(parseData(flags.data)), requestOptions)),
+		normalizeEnvelope(await requestJson(`${baseUrl}/tool/${encodeURIComponent(name)}`, postJson(parsed), requestOptions)),
 		manifest,
 	);
 	writeJson(response);
@@ -879,6 +946,7 @@ function filterDiscoverableInstances(items) {
 }
 
 export const __testOnly = {
+	buildTokenRefresh,
 	findMatchingInstance,
 	formatCandidate,
 	getActiveInstances,

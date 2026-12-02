@@ -86,9 +86,9 @@ namespace Pie
             }
         }
 
-        public static void Stop()
+        public static void Stop(bool cancelSharedTransports = true)
         {
-            StopInternal("stop", false, ShutdownWaitMs);
+            StopInternal("stop", false, ShutdownWaitMs, cancelSharedTransports);
         }
 
         public static void BeginDomainReloadShutdown()
@@ -98,17 +98,20 @@ namespace Pie
             // Do not attempt transparent streaming resume here; PieChat records an interrupted
             // snapshot and reloads session state after the new AppDomain is ready.
             PieDiagnostics.Info("[PieDevRpcServer] before reload: stopping runtime services");
-            StopInternal("domain_reload", true, ShutdownWaitMs);
+            StopInternal("domain_reload", true, ShutdownWaitMs, true);
         }
 
-        private static void StopInternal(string reason, bool preserveReloadPending, int waitMs)
+        private static void StopInternal(string reason, bool preserveReloadPending, int waitMs, bool cancelSharedTransports)
         {
             Task loopTask = null;
             lock (SyncRoot)
             {
                 PieUnityCapabilitiesBootstrap.ShutdownAll();
-                PieHttpBridge.CancelAllRequests();
-                PieFileBridge.CancelAllRequests();
+                if (cancelSharedTransports)
+                {
+                    PieHttpBridge.CancelAllRequests();
+                    PieFileBridge.CancelAllRequests();
+                }
                 try { _cts?.Cancel(); } catch { }
                 try { _listener?.Close(); } catch { }
 
@@ -217,8 +220,17 @@ namespace Pie
 
                 if (path.StartsWith("/tool/", StringComparison.Ordinal))
                 {
+                    if (!string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                    {
+                        WriteJson(context.Response, 405, "{\"ok\":false,\"errorCode\":\"METHOD_NOT_ALLOWED\",\"error\":\"POST is required for /tool endpoints.\"}");
+                        return;
+                    }
+                    if (!TryReadJsonObjectBody(request, out var toolBody, out var toolBodyStatus, out var toolBodyCode, out var toolBodyError))
+                    {
+                        WriteJson(context.Response, toolBodyStatus, $"{{\"ok\":false,\"errorCode\":\"{toolBodyCode}\",\"error\":\"{EscapeJson(toolBodyError)}\"}}");
+                        return;
+                    }
                     var toolName = Uri.UnescapeDataString(path.Substring("/tool/".Length));
-                    var toolBody = ReadRequestBody(request);
                     var toolResponse = string.Equals(toolName, "unity_script_run", StringComparison.Ordinal)
                         ? HandleScriptTaskTool("unity_script_run", argsJson => PieUnityCapabilitiesBootstrap.StartUnityScriptRun(argsJson), toolBody, _cts != null ? _cts.Token : CancellationToken.None)
                         : string.Equals(toolName, "game_use_run", StringComparison.Ordinal)
@@ -234,8 +246,18 @@ namespace Pie
                     return;
                 }
 
+                if (!string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                {
+                    WriteJson(context.Response, 405, "{\"ok\":false,\"errorCode\":\"METHOD_NOT_ALLOWED\",\"error\":\"POST is required for /rpc endpoints.\"}");
+                    return;
+                }
+
+                if (!TryReadJsonObjectBody(request, out var body, out var bodyStatus, out var bodyCode, out var bodyError))
+                {
+                    WriteJson(context.Response, bodyStatus, $"{{\"ok\":false,\"errorCode\":\"{bodyCode}\",\"error\":\"{EscapeJson(bodyError)}\"}}");
+                    return;
+                }
                 var method = Uri.UnescapeDataString(path.Substring("/rpc/".Length));
-                var body = ReadRequestBody(request);
                 var responseJson = PieDevRpcDispatcher.InvokeSync(() => BuildCapabilityEnvelope("rpc", method, body));
                 WriteJson(context.Response, 200, responseJson);
             }
@@ -392,15 +414,94 @@ namespace Pie
             throw new InvalidOperationException($"No available port in {PieUnityCapabilitiesConstants.DefaultPort}-{PieUnityCapabilitiesConstants.MaxPort}");
         }
 
-        private static string ReadRequestBody(HttpListenerRequest request)
+        private const int MaxRequestBodyBytes = 8 * 1024 * 1024;
+
+        private static bool TryReadJsonObjectBody(
+            HttpListenerRequest request,
+            out string body,
+            out int statusCode,
+            out string errorCode,
+            out string error)
         {
-            if (!string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
-                return "{}";
+            body = "{}";
+            statusCode = 200;
+            errorCode = "";
+            error = "";
+            if (request.ContentLength64 > MaxRequestBodyBytes)
+            {
+                statusCode = 413;
+                errorCode = "PAYLOAD_TOO_LARGE";
+                error = $"Request body exceeds {MaxRequestBodyBytes} bytes.";
+                return false;
+            }
 
             using var buffer = new MemoryStream();
-            request.InputStream.CopyTo(buffer);
-            var body = Encoding.UTF8.GetString(buffer.ToArray());
-            return string.IsNullOrWhiteSpace(body) ? "{}" : body;
+            var chunk = new byte[8192];
+            int read;
+            while ((read = request.InputStream.Read(chunk, 0, chunk.Length)) > 0)
+            {
+                if (buffer.Length + read > MaxRequestBodyBytes)
+                {
+                    statusCode = 413;
+                    errorCode = "PAYLOAD_TOO_LARGE";
+                    error = $"Request body exceeds {MaxRequestBodyBytes} bytes.";
+                    return false;
+                }
+                buffer.Write(chunk, 0, read);
+            }
+
+            var raw = Encoding.UTF8.GetString(buffer.ToArray());
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                body = "{}";
+                return true;
+            }
+
+            if (!IsWellFormedJsonObject(raw))
+            {
+                statusCode = 400;
+                errorCode = "INVALID_JSON";
+                error = "Request body must be a valid JSON object.";
+                return false;
+            }
+
+            body = raw;
+            return true;
+        }
+
+        private static bool IsWellFormedJsonObject(string raw)
+        {
+            var trimmed = raw.Trim();
+            if (trimmed.Length < 2 || trimmed[0] != '{' || trimmed[trimmed.Length - 1] != '}')
+                return false;
+            var depth = 0;
+            var inString = false;
+            var escaped = false;
+            for (var i = 0; i < trimmed.Length; i++)
+            {
+                var c = trimmed[i];
+                if (inString)
+                {
+                    if (escaped) { escaped = false; continue; }
+                    if (c == '\\') { escaped = true; continue; }
+                    if (c == '"') { inString = false; continue; }
+                    if (c < 0x20) return false;
+                    continue;
+                }
+                if (c == '"') { inString = true; continue; }
+                if (c == '{' || c == '[')
+                {
+                    depth++;
+                    continue;
+                }
+                if (c == '}' || c == ']')
+                {
+                    depth--;
+                    if (depth < 0) return false;
+                    if (depth == 0 && i != trimmed.Length - 1) return false;
+                }
+            }
+            return !inString && depth == 0;
         }
 
         private static string BuildCapabilityEnvelope(string kind, string name, string argsJson)

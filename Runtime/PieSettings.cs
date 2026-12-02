@@ -407,9 +407,9 @@ namespace Pie
                 }
             }
 
-            public static void Stop()
+            public static void Stop(bool cancelSharedTransports = true)
             {
-                StopInternal("stop", false, ShutdownWaitMs);
+                StopInternal("stop", false, ShutdownWaitMs, cancelSharedTransports);
             }
 
             public static void BeginDomainReloadShutdown()
@@ -419,17 +419,20 @@ namespace Pie
                 // Do not attempt transparent streaming resume here; PieChat records an interrupted
                 // snapshot and reloads session state after the new AppDomain is ready.
                 PieDiagnostics.Info("[PieDevRpcServer] before reload: stopping runtime services");
-                StopInternal("domain_reload", true, ShutdownWaitMs);
+                StopInternal("domain_reload", true, ShutdownWaitMs, true);
             }
 
-            private static void StopInternal(string reason, bool preserveReloadPending, int waitMs)
+            private static void StopInternal(string reason, bool preserveReloadPending, int waitMs, bool cancelSharedTransports)
             {
                 Task loopTask = null;
                 lock (SyncRoot)
                 {
                     PieUnityCapabilitiesBootstrap.ShutdownAll();
-                    PieHttpBridge.CancelAllRequests();
-                    PieFileBridge.CancelAllRequests();
+                    if (cancelSharedTransports)
+                    {
+                        PieHttpBridge.CancelAllRequests();
+                        PieFileBridge.CancelAllRequests();
+                    }
                     try { _cts?.Cancel(); } catch { }
                     try { _listener?.Close(); } catch { }
 
@@ -538,8 +541,17 @@ namespace Pie
 
                     if (path.StartsWith("/tool/", StringComparison.Ordinal))
                     {
+                        if (!string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                        {
+                            WriteJson(context.Response, 405, "{\"ok\":false,\"errorCode\":\"METHOD_NOT_ALLOWED\",\"error\":\"POST is required for /tool endpoints.\"}");
+                            return;
+                        }
+                        if (!TryReadJsonObjectBody(request, out var toolBody, out var toolBodyStatus, out var toolBodyCode, out var toolBodyError))
+                        {
+                            WriteJson(context.Response, toolBodyStatus, $"{{\"ok\":false,\"errorCode\":\"{toolBodyCode}\",\"error\":\"{EscapeJson(toolBodyError)}\"}}");
+                            return;
+                        }
                         var toolName = Uri.UnescapeDataString(path.Substring("/tool/".Length));
-                        var toolBody = ReadRequestBody(request);
                         var toolResponse = string.Equals(toolName, "unity_script_run", StringComparison.Ordinal)
                             ? HandleScriptTaskTool("unity_script_run", argsJson => PieUnityCapabilitiesBootstrap.StartUnityScriptRun(argsJson), toolBody, _cts != null ? _cts.Token : CancellationToken.None)
                             : string.Equals(toolName, "game_use_run", StringComparison.Ordinal)
@@ -555,8 +567,18 @@ namespace Pie
                         return;
                     }
 
+                    if (!string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                    {
+                        WriteJson(context.Response, 405, "{\"ok\":false,\"errorCode\":\"METHOD_NOT_ALLOWED\",\"error\":\"POST is required for /rpc endpoints.\"}");
+                        return;
+                    }
+
+                    if (!TryReadJsonObjectBody(request, out var body, out var bodyStatus, out var bodyCode, out var bodyError))
+                    {
+                        WriteJson(context.Response, bodyStatus, $"{{\"ok\":false,\"errorCode\":\"{bodyCode}\",\"error\":\"{EscapeJson(bodyError)}\"}}");
+                        return;
+                    }
                     var method = Uri.UnescapeDataString(path.Substring("/rpc/".Length));
-                    var body = ReadRequestBody(request);
                     var responseJson = PieDevRpcDispatcher.InvokeSync(() => BuildCapabilityEnvelope("rpc", method, body));
                     WriteJson(context.Response, 200, responseJson);
                 }
@@ -713,15 +735,94 @@ namespace Pie
                 throw new InvalidOperationException($"No available port in {PieUnityCapabilitiesConstants.DefaultPort}-{PieUnityCapabilitiesConstants.MaxPort}");
             }
 
-            private static string ReadRequestBody(HttpListenerRequest request)
+            private const int MaxRequestBodyBytes = 8 * 1024 * 1024;
+
+            private static bool TryReadJsonObjectBody(
+                HttpListenerRequest request,
+                out string body,
+                out int statusCode,
+                out string errorCode,
+                out string error)
             {
-                if (!string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
-                    return "{}";
+                body = "{}";
+                statusCode = 200;
+                errorCode = "";
+                error = "";
+                if (request.ContentLength64 > MaxRequestBodyBytes)
+                {
+                    statusCode = 413;
+                    errorCode = "PAYLOAD_TOO_LARGE";
+                    error = $"Request body exceeds {MaxRequestBodyBytes} bytes.";
+                    return false;
+                }
 
                 using var buffer = new MemoryStream();
-                request.InputStream.CopyTo(buffer);
-                var body = Encoding.UTF8.GetString(buffer.ToArray());
-                return string.IsNullOrWhiteSpace(body) ? "{}" : body;
+                var chunk = new byte[8192];
+                int read;
+                while ((read = request.InputStream.Read(chunk, 0, chunk.Length)) > 0)
+                {
+                    if (buffer.Length + read > MaxRequestBodyBytes)
+                    {
+                        statusCode = 413;
+                        errorCode = "PAYLOAD_TOO_LARGE";
+                        error = $"Request body exceeds {MaxRequestBodyBytes} bytes.";
+                        return false;
+                    }
+                    buffer.Write(chunk, 0, read);
+                }
+
+                var raw = Encoding.UTF8.GetString(buffer.ToArray());
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    body = "{}";
+                    return true;
+                }
+
+                if (!IsWellFormedJsonObject(raw))
+                {
+                    statusCode = 400;
+                    errorCode = "INVALID_JSON";
+                    error = "Request body must be a valid JSON object.";
+                    return false;
+                }
+
+                body = raw;
+                return true;
+            }
+
+            private static bool IsWellFormedJsonObject(string raw)
+            {
+                var trimmed = raw.Trim();
+                if (trimmed.Length < 2 || trimmed[0] != '{' || trimmed[trimmed.Length - 1] != '}')
+                    return false;
+                var depth = 0;
+                var inString = false;
+                var escaped = false;
+                for (var i = 0; i < trimmed.Length; i++)
+                {
+                    var c = trimmed[i];
+                    if (inString)
+                    {
+                        if (escaped) { escaped = false; continue; }
+                        if (c == '\\') { escaped = true; continue; }
+                        if (c == '"') { inString = false; continue; }
+                        if (c < 0x20) return false;
+                        continue;
+                    }
+                    if (c == '"') { inString = true; continue; }
+                    if (c == '{' || c == '[')
+                    {
+                        depth++;
+                        continue;
+                    }
+                    if (c == '}' || c == ']')
+                    {
+                        depth--;
+                        if (depth < 0) return false;
+                        if (depth == 0 && i != trimmed.Length - 1) return false;
+                    }
+                }
+                return !inString && depth == 0;
             }
 
             private static string BuildCapabilityEnvelope(string kind, string name, string argsJson)
@@ -1758,6 +1859,8 @@ namespace Pie
             {
                 var bridge = PieBridge.Instance;
                 if (bridge == null || !bridge.IsInitialized)
+                    bridge = PieBridge.EnsureShared();
+                if (bridge == null || !bridge.IsInitialized)
                     throw new InvalidOperationException("Unity script host is not initialized.");
 
                 return bridge.InvokeUnityScriptHost(method, argsJson ?? "{}");
@@ -2018,7 +2121,7 @@ namespace Pie
     // Merged from Runtime/UnityCapabilities/PieUnityCapabilitiesConstants.cs
     public static class PieUnityCapabilitiesConstants
         {
-            public const string Version = "0.1.60";
+            public const string Version = "0.1.61";
             public const string ManifestSchemaVersion = "2";
             public const string SkillProtocolVersion = "pie-unity-rpc/2";
             public const int DefaultPort = 8091;
@@ -2789,6 +2892,15 @@ namespace Pie
                         return false;
                     }
 
+                    if (!ValidateParameters(registration.Descriptor?.parameters, argsJson, out var validationError))
+                    {
+                        handlerInvoked = true;
+                        resultJson = "null";
+                        error = validationError;
+                        PieDiagnostics.Warning($"[PieUnityCapabilityRegistry] {kind} {name} rejected: {validationError}");
+                        return false;
+                    }
+
                     try
                     {
                         handlerInvoked = true;
@@ -3045,6 +3157,338 @@ namespace Pie
                 PieDiagnostics.Warning($"[PieUnityCapabilityRegistry] {message}");
             }
 
+            internal static bool ValidateParameters(
+                PieUnityParameterDescriptor[] parameters,
+                string argsJson,
+                out string error)
+            {
+                error = "";
+                if (parameters == null || parameters.Length == 0)
+                    return true;
+
+                if (!TryReadTopLevelJsonTypes(argsJson, out var fieldTypes, out var parseError))
+                {
+                    error = parseError;
+                    return false;
+                }
+
+                for (var i = 0; i < parameters.Length; i++)
+                {
+                    var param = parameters[i];
+                    if (param == null || string.IsNullOrWhiteSpace(param.name))
+                        continue;
+
+                    var expected = (param.type ?? "").Trim().ToLowerInvariant();
+                    var hasValue = fieldTypes.TryGetValue(param.name, out var actualType);
+                    if (!hasValue)
+                    {
+                        if (param.required)
+                        {
+                            error = $"Invalid parameter '{param.name}': required parameter is missing.";
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (string.Equals(actualType, "null", StringComparison.Ordinal))
+                    {
+                        if (param.required && !string.Equals(expected, "any", StringComparison.Ordinal))
+                        {
+                            error = $"Invalid parameter '{param.name}': required parameter is missing.";
+                            return false;
+                        }
+                        continue;
+                    }
+
+                    if (string.IsNullOrEmpty(expected) || string.Equals(expected, "any", StringComparison.Ordinal))
+                        continue;
+
+                    var ok = expected.EndsWith("[]", StringComparison.Ordinal)
+                        ? string.Equals(actualType, "array", StringComparison.Ordinal)
+                        : expected switch
+                        {
+                            "string" => string.Equals(actualType, "string", StringComparison.Ordinal),
+                            "integer" => string.Equals(actualType, "integer", StringComparison.Ordinal),
+                            "number" => string.Equals(actualType, "integer", StringComparison.Ordinal) || string.Equals(actualType, "number", StringComparison.Ordinal),
+                            "boolean" => string.Equals(actualType, "boolean", StringComparison.Ordinal),
+                            "object" => string.Equals(actualType, "object", StringComparison.Ordinal),
+                            "array" => string.Equals(actualType, "array", StringComparison.Ordinal),
+                            _ => true,
+                        };
+                    if (!ok)
+                    {
+                        error = $"Invalid parameter '{param.name}': expected {expected}, got {actualType}.";
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            private static bool TryReadTopLevelJsonTypes(
+                string json,
+                out Dictionary<string, string> fieldTypes,
+                out string error)
+            {
+                fieldTypes = new Dictionary<string, string>(StringComparer.Ordinal);
+                error = "";
+                if (string.IsNullOrWhiteSpace(json))
+                    return true;
+
+                var s = json;
+                var i = 0;
+                SkipJsonWs(s, ref i);
+                if (i >= s.Length || s[i] != '{')
+                {
+                    error = "Invalid arguments: expected a JSON object.";
+                    return false;
+                }
+                i++;
+                SkipJsonWs(s, ref i);
+                if (i < s.Length && s[i] == '}')
+                {
+                    i++;
+                    SkipJsonWs(s, ref i);
+                    if (i == s.Length) return true;
+                    error = "Invalid arguments: unexpected trailing content after JSON object.";
+                    return false;
+                }
+
+                while (i < s.Length)
+                {
+                    SkipJsonWs(s, ref i);
+                    if (!TryReadJsonString(s, ref i, out var key))
+                    {
+                        error = "Invalid arguments: malformed JSON object key.";
+                        return false;
+                    }
+                    SkipJsonWs(s, ref i);
+                    if (i >= s.Length || s[i] != ':')
+                    {
+                        error = "Invalid arguments: expected ':' after JSON object key.";
+                        return false;
+                    }
+                    i++;
+                    SkipJsonWs(s, ref i);
+                    if (!TrySkipAndClassifyJsonValue(s, ref i, 0, out var valueType))
+                    {
+                        error = $"Invalid arguments: malformed JSON value for '{key}'.";
+                        return false;
+                    }
+                    fieldTypes[key] = valueType;
+                    SkipJsonWs(s, ref i);
+                    if (i >= s.Length)
+                    {
+                        error = "Invalid arguments: unterminated JSON object.";
+                        return false;
+                    }
+                    if (s[i] == '}')
+                    {
+                        i++;
+                        SkipJsonWs(s, ref i);
+                        if (i == s.Length) return true;
+                        error = "Invalid arguments: unexpected trailing content after JSON object.";
+                        return false;
+                    }
+                    if (s[i] != ',')
+                    {
+                        error = "Invalid arguments: expected ',' or '}' in JSON object.";
+                        return false;
+                    }
+                    i++;
+                }
+
+                error = "Invalid arguments: unterminated JSON object.";
+                return false;
+            }
+
+            private static void SkipJsonWs(string s, ref int i)
+            {
+                while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n'))
+                    i++;
+            }
+
+            private static bool TryReadJsonString(string s, ref int i, out string value)
+            {
+                value = "";
+                if (i >= s.Length || s[i] != '"')
+                    return false;
+                i++;
+                var sb = new System.Text.StringBuilder();
+                while (i < s.Length)
+                {
+                    var c = s[i++];
+                    if (c == '"')
+                    {
+                        value = sb.ToString();
+                        return true;
+                    }
+                    if (c == '\\')
+                    {
+                        if (i >= s.Length) return false;
+                        var esc = s[i++];
+                        switch (esc)
+                        {
+                            case '"': sb.Append('"'); break;
+                            case '\\': sb.Append('\\'); break;
+                            case '/': sb.Append('/'); break;
+                            case 'b': sb.Append('\b'); break;
+                            case 'f': sb.Append('\f'); break;
+                            case 'n': sb.Append('\n'); break;
+                            case 'r': sb.Append('\r'); break;
+                            case 't': sb.Append('\t'); break;
+                            case 'u':
+                                if (i + 4 > s.Length) return false;
+                                if (!IsAsciiHexDigit(s[i]) || !IsAsciiHexDigit(s[i + 1]) || !IsAsciiHexDigit(s[i + 2]) || !IsAsciiHexDigit(s[i + 3]))
+                                    return false;
+                                var code = Convert.ToInt32(s.Substring(i, 4), 16);
+                                sb.Append((char)code);
+                                i += 4;
+                                break;
+                            default:
+                                return false;
+                        }
+                        continue;
+                    }
+                    if (c < 0x20) return false;
+                    sb.Append(c);
+                }
+                return false;
+            }
+
+            private static bool IsAsciiHexDigit(char c)
+            {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            }
+
+            private const int MaxJsonValidationDepth = 32;
+
+            private static bool TrySkipAndClassifyJsonValue(string s, ref int i, int depth, out string valueType)
+            {
+                valueType = "";
+                if (depth > MaxJsonValidationDepth || i >= s.Length)
+                    return false;
+
+                var c = s[i];
+                if (c == '"')
+                {
+                    if (!TryReadJsonString(s, ref i, out _)) return false;
+                    valueType = "string";
+                    return true;
+                }
+                if (c == '{')
+                {
+                    if (!TrySkipJsonObject(s, ref i, depth + 1)) return false;
+                    valueType = "object";
+                    return true;
+                }
+                if (c == '[')
+                {
+                    if (!TrySkipJsonArray(s, ref i, depth + 1)) return false;
+                    valueType = "array";
+                    return true;
+                }
+                if (s.Length - i >= 4 && string.CompareOrdinal(s, i, "true", 0, 4) == 0)
+                {
+                    i += 4;
+                    valueType = "boolean";
+                    return true;
+                }
+                if (s.Length - i >= 5 && string.CompareOrdinal(s, i, "false", 0, 5) == 0)
+                {
+                    i += 5;
+                    valueType = "boolean";
+                    return true;
+                }
+                if (s.Length - i >= 4 && string.CompareOrdinal(s, i, "null", 0, 4) == 0)
+                {
+                    i += 4;
+                    valueType = "null";
+                    return true;
+                }
+                if (c == '-' || (c >= '0' && c <= '9'))
+                {
+                    var start = i;
+                    if (s[i] == '-') i++;
+                    if (i >= s.Length || s[i] < '0' || s[i] > '9') return false;
+                    if (s[i] == '0') i++;
+                    else while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+
+                    var isFloat = false;
+                    if (i < s.Length && s[i] == '.')
+                    {
+                        isFloat = true;
+                        i++;
+                        if (i >= s.Length || s[i] < '0' || s[i] > '9') return false;
+                        while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+                    }
+                    if (i < s.Length && (s[i] == 'e' || s[i] == 'E'))
+                    {
+                        isFloat = true;
+                        i++;
+                        if (i < s.Length && (s[i] == '+' || s[i] == '-')) i++;
+                        if (i >= s.Length || s[i] < '0' || s[i] > '9') return false;
+                        while (i < s.Length && s[i] >= '0' && s[i] <= '9') i++;
+                    }
+                    if (i == start) return false;
+                    valueType = isFloat ? "number" : "integer";
+                    return true;
+                }
+                return false;
+            }
+
+            private static bool TrySkipJsonObject(string s, ref int i, int depth)
+            {
+                if (depth > MaxJsonValidationDepth || i >= s.Length || s[i] != '{')
+                    return false;
+                i++;
+                SkipJsonWs(s, ref i);
+                if (i < s.Length && s[i] == '}')
+                {
+                    i++;
+                    return true;
+                }
+                while (i < s.Length)
+                {
+                    SkipJsonWs(s, ref i);
+                    if (!TryReadJsonString(s, ref i, out _)) return false;
+                    SkipJsonWs(s, ref i);
+                    if (i >= s.Length || s[i] != ':') return false;
+                    i++;
+                    SkipJsonWs(s, ref i);
+                    if (!TrySkipAndClassifyJsonValue(s, ref i, depth, out _)) return false;
+                    SkipJsonWs(s, ref i);
+                    if (i >= s.Length) return false;
+                    if (s[i] == '}') { i++; return true; }
+                    if (s[i] != ',') return false;
+                    i++;
+                }
+                return false;
+            }
+
+            private static bool TrySkipJsonArray(string s, ref int i, int depth)
+            {
+                if (depth > MaxJsonValidationDepth || i >= s.Length || s[i] != '[')
+                    return false;
+                i++;
+                SkipJsonWs(s, ref i);
+                if (i < s.Length && s[i] == ']')
+                {
+                    i++;
+                    return true;
+                }
+                while (i < s.Length)
+                {
+                    SkipJsonWs(s, ref i);
+                    if (!TrySkipAndClassifyJsonValue(s, ref i, depth, out _)) return false;
+                    SkipJsonWs(s, ref i);
+                    if (i >= s.Length) return false;
+                    if (s[i] == ']') { i++; return true; }
+                    if (s[i] != ',') return false;
+                    i++;
+                }
+                return false;
+            }
+
             private static string DeriveProjectName(string projectPath)
             {
                 var normalized = (projectPath ?? "").Replace("\\", "/").TrimEnd('/');
@@ -3252,7 +3696,13 @@ namespace Pie
                     return "{\"refreshed\":true,\"deferred\":true,\"summary\":\"Editor assets refresh deferred to editor idle (play mode).\"}";
                 }
                 UnityEditor.AssetDatabase.Refresh();
-                return "{\"refreshed\":true,\"summary\":\"Editor assets refreshed.\"}";
+                var editorFocused = UnityEditorInternal.InternalEditorUtility.isApplicationActive;
+                var focusedJson = editorFocused ? "true" : "false";
+                if (!editorFocused && !Application.isBatchMode)
+                {
+                    return "{\"refreshed\":false,\"queued\":true,\"editorFocused\":false,\"summary\":\"Editor is unfocused; AssetDatabase.Refresh was queued but Unity may defer import until focus returns. For C# changes without focusing, call unity_recompile with explicit paths.\"}";
+                }
+                return "{\"refreshed\":true,\"editorFocused\":" + focusedJson + ",\"summary\":\"Editor assets refreshed.\"}";
     #else
                 return "{\"refreshed\":false,\"summary\":\"Refresh is a no-op in runtime mode.\"}";
     #endif
@@ -3363,7 +3813,14 @@ namespace Pie
 
             private static string SetTransformJson(PieUnityApplyPayload payload)
             {
+                if (!payload.applyPosition && !payload.applyRotation && !payload.applyScale)
+                throw new InvalidOperationException("set_transform requires at least one of applyPosition, applyRotation, or applyScale to be true.");
+
                 var gameObject = ResolveApplyTarget(payload);
+                #if UNITY_EDITOR
+                if (!UnityEditor.EditorApplication.isPlaying)
+                UnityEditor.Undo.RecordObject(gameObject.transform, "Pie Set Transform");
+                #endif
 
                 if (payload.applyPosition)
                     gameObject.transform.position = new Vector3(payload.x, payload.y, payload.z);
@@ -3390,16 +3847,27 @@ namespace Pie
             {
                 var gameObject = ResolveApplyTarget(payload, requireExplicitTarget: true);
                 var targetRef = ToRef(gameObject);
-    #if UNITY_EDITOR
-                if (UnityEditor.EditorApplication.isPlaying) UnityEngine.Object.Destroy(gameObject);
-                else UnityEditor.Undo.DestroyObjectImmediate(gameObject);
-    #else
+    var deferred = false;
+                #if UNITY_EDITOR
+                if (UnityEditor.EditorApplication.isPlaying)
+    {
                 UnityEngine.Object.Destroy(gameObject);
-    #endif
+    deferred = true;
+                }
+                else
+                {
+                UnityEditor.Undo.DestroyObjectImmediate(gameObject);
+                }
+                #else
+                UnityEngine.Object.Destroy(gameObject);
+                deferred = true;
+                #endif
                 var result = new PieUnityApplyResult
                 {
                     action = "destroy_scene_object",
-                    summary = "Destroyed scene object " + targetRef.name + ".",
+                    summary = deferred
+                    ? "Scheduled deferred destroy for scene object " + targetRef.name + " (takes effect on the next advancing Play frame)."
+                    : "Destroyed scene object " + targetRef.name + ".",
                     target = targetRef,
                     createdRefs = new PieUnityRef[0],
                 };
@@ -3409,6 +3877,10 @@ namespace Pie
             private static string SetActiveJson(PieUnityApplyPayload payload)
             {
                 var gameObject = ResolveApplyTarget(payload);
+                #if UNITY_EDITOR
+                if (!UnityEditor.EditorApplication.isPlaying)
+                UnityEditor.Undo.RecordObject(gameObject, "Pie Set Active");
+                #endif
                 gameObject.SetActive(payload.active);
     #if UNITY_EDITOR
                 MarkSceneObjectChanged(gameObject);
@@ -3435,7 +3907,14 @@ namespace Pie
                 if (parent == null)
                     throw new InvalidOperationException("Parent object not found.");
 
+                #if UNITY_EDITOR
+                if (!UnityEditor.EditorApplication.isPlaying)
+                UnityEditor.Undo.SetTransformParent(gameObject.transform, parent.transform, "Pie Set Parent");
+                else
                 gameObject.transform.SetParent(parent.transform, false);
+                #else
+                gameObject.transform.SetParent(parent.transform, false);
+                #endif
     #if UNITY_EDITOR
                 MarkSceneObjectChanged(gameObject);
     #endif
@@ -4011,20 +4490,46 @@ namespace Pie
             }
     #endif
 
+            private static List<Scene> GetLoadedScenesOrdered(string sceneFilter = null)
+            {
+                var ordered = new List<Scene>();
+                var active = SceneManager.GetActiveScene();
+                var matchesFilter = new Func<Scene, bool>(s =>
+                    s.IsValid() && s.isLoaded && (
+                        string.IsNullOrWhiteSpace(sceneFilter)
+                        || string.Equals(s.path, sceneFilter, StringComparison.Ordinal)
+                        || string.Equals(s.name, sceneFilter, StringComparison.Ordinal)));
+
+                if (matchesFilter(active))
+                    ordered.Add(active);
+
+                var count = SceneManager.sceneCount;
+                for (var i = 0; i < count; i++)
+                {
+                    var candidate = SceneManager.GetSceneAt(i);
+                    if (!matchesFilter(candidate))
+                        continue;
+                    if (active.IsValid() && candidate == active)
+                        continue;
+                    ordered.Add(candidate);
+                }
+                return ordered;
+            }
+
             private static PieUnityRef[] QuerySceneObjects(PieUnityQueryPayload payload)
             {
                 var limit = Math.Max(1, payload.limit <= 0 ? 20 : payload.limit);
                 var results = new List<PieUnityRef>();
-                var scene = SceneManager.GetActiveScene();
-                if (!scene.IsValid())
-                    return new PieUnityRef[0];
-
-                var roots = scene.GetRootGameObjects();
-                for (var i = 0; i < roots.Length; i++)
+                var scenes = GetLoadedScenesOrdered();
+                for (var s = 0; s < scenes.Count && results.Count < limit; s++)
                 {
-                    CollectMatches(roots[i], payload, results, limit);
-                    if (results.Count >= limit)
-                        break;
+                    var roots = scenes[s].GetRootGameObjects();
+                    for (var i = 0; i < roots.Length; i++)
+                    {
+                        CollectMatches(roots[i], payload, results, limit);
+                        if (results.Count >= limit)
+                            break;
+                    }
                 }
 
                 return results.ToArray();
@@ -4120,37 +4625,96 @@ namespace Pie
                 if (target == null)
                     return null;
 
-                var scene = SceneManager.GetActiveScene();
-                if (!scene.IsValid())
-                    return null;
-
-                var roots = scene.GetRootGameObjects();
-                for (var i = 0; i < roots.Length; i++)
+                var scenes = GetLoadedScenesOrdered(target.scene);
+                if (!string.IsNullOrWhiteSpace(target.id))
                 {
-                    var resolved = ResolveSceneObjectRecursive(roots[i], target);
+                    // Instance ID is authoritative when present: never silently fall
+                    // back to path/name when an explicit ID is stale, or a mutation
+                    // could destroy/edit a different same-named object.
+                    var searchScenes = scenes.Count > 0 ? scenes : GetLoadedScenesOrdered();
+                    for (var s = 0; s < searchScenes.Count; s++)
+                    {
+                        var roots = searchScenes[s].GetRootGameObjects();
+                        for (var i = 0; i < roots.Length; i++)
+                        {
+                            var resolved = ResolveSceneObjectByIdRecursive(roots[i], target.id);
+                            if (resolved != null)
+                                return resolved;
+                        }
+                    }
+                    return null;
+                }
+
+                if (!string.IsNullOrWhiteSpace(target.path))
+                {
+                    var matches = new List<GameObject>(2);
+                    for (var s = 0; s < scenes.Count && matches.Count < 2; s++)
+                    {
+                        var roots = scenes[s].GetRootGameObjects();
+                        for (var i = 0; i < roots.Length && matches.Count < 2; i++)
+                            CollectSceneObjectsByPathRecursive(roots[i], target.path, matches);
+                    }
+                    if (matches.Count > 1)
+                        throw new InvalidOperationException($"Ambiguous scene object path '{target.path}'; specify ref.id.");
+                    return matches.Count == 1 ? matches[0] : null;
+                }
+
+                if (!string.IsNullOrWhiteSpace(target.name))
+                {
+                    var matches = new List<GameObject>(2);
+                    for (var s = 0; s < scenes.Count && matches.Count < 2; s++)
+                    {
+                        var roots = scenes[s].GetRootGameObjects();
+                        for (var i = 0; i < roots.Length && matches.Count < 2; i++)
+                            CollectSceneObjectsByNameRecursive(roots[i], target.name, matches);
+                    }
+                    if (matches.Count > 1)
+                        throw new InvalidOperationException($"Ambiguous scene object name '{target.name}'; specify ref.id or ref.path.");
+                    return matches.Count == 1 ? matches[0] : null;
+                }
+
+                return null;
+            }
+
+            private static GameObject ResolveSceneObjectByIdRecursive(GameObject gameObject, string id)
+            {
+                if (gameObject == null)
+                    return null;
+                if (string.Equals(id, gameObject.GetInstanceID().ToString(), StringComparison.Ordinal))
+                    return gameObject;
+
+                var transform = gameObject.transform;
+                for (var i = 0; i < transform.childCount; i++)
+                {
+                    var resolved = ResolveSceneObjectByIdRecursive(transform.GetChild(i).gameObject, id);
                     if (resolved != null)
                         return resolved;
                 }
                 return null;
             }
 
-            private static GameObject ResolveSceneObjectRecursive(GameObject gameObject, PieUnityRef target)
+            private static void CollectSceneObjectsByPathRecursive(GameObject gameObject, string path, List<GameObject> matches)
             {
-                if (gameObject == null)
-                    return null;
-
-                if (string.Equals(target.id, gameObject.GetInstanceID().ToString(), StringComparison.Ordinal)
-                    || (!string.IsNullOrWhiteSpace(target.path) && string.Equals(target.path, BuildHierarchyPath(gameObject.transform), StringComparison.Ordinal)))
-                    return gameObject;
+                if (gameObject == null || matches.Count >= 2)
+                    return;
+                if (string.Equals(path, BuildHierarchyPath(gameObject.transform), StringComparison.Ordinal))
+                    matches.Add(gameObject);
 
                 var transform = gameObject.transform;
-                for (var i = 0; i < transform.childCount; i++)
-                {
-                    var resolved = ResolveSceneObjectRecursive(transform.GetChild(i).gameObject, target);
-                    if (resolved != null)
-                        return resolved;
-                }
-                return null;
+                for (var i = 0; i < transform.childCount && matches.Count < 2; i++)
+                    CollectSceneObjectsByPathRecursive(transform.GetChild(i).gameObject, path, matches);
+            }
+
+            private static void CollectSceneObjectsByNameRecursive(GameObject gameObject, string name, List<GameObject> matches)
+            {
+                if (gameObject == null || matches.Count >= 2)
+                    return;
+                if (string.Equals(name, gameObject.name, StringComparison.Ordinal))
+                    matches.Add(gameObject);
+
+                var transform = gameObject.transform;
+                for (var i = 0; i < transform.childCount && matches.Count < 2; i++)
+                    CollectSceneObjectsByNameRecursive(transform.GetChild(i).gameObject, name, matches);
             }
 
             private static GameObject ResolveSceneObjectByQuery(string nameOrPath)

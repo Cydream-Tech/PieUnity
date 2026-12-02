@@ -6,7 +6,7 @@ It uses a runtime-first architecture: the agent core runs in Runtime, while the 
 ## Highlights
 
 - Streaming chat and tool execution inside Unity
-- Runtime and Editor share the same agent core
+- Runtime and Editor share the same agent core (`PieAgent`), low-latency decision facade (`PieDecider`), and voice capture/transcription (`PieVoice`)
 - Project assets live under `Assets/Pie`
 - Runtime state lives under `Application.persistentDataPath/Pie`
 - Project skills, project extensions, and project AGENTS.md context are first-class package concepts
@@ -695,6 +695,21 @@ module.exports = (api) => {
   });
 };
 ```
+
+## Multi-Instance Runtime Agents (`PieAgent` & Shared `PieBridge`)
+
+Games and runtime subsystems can host multiple independent, isolated Pie agents inside the same Unity process (Editor and IL2CPP Players) alongside `PieRunner` or `PieChatWindow` without creating duplicate V8 `JsEnv` instances:
+
+- Acquire a counted lease on the shared runtime via `PieBridge.AcquireShared(projectRoot, settings, drivenByCallerUpdate: false)` (and release it via `PieBridge.ReleaseShared(bridge)`). When no `PieRunner` drives `Tick()`, `PieBridge` attaches a lightweight hidden `PieSharedBridgePump` automatically.
+- Instantiate isolated agents via `PieAgent.Create(new PieAgentOptions { SystemPrompt = "...", Provider = "...", Model = "..." })` (or `bridge.CreateAgent(options)`).
+- **Least-privilege default**: `PieAgent` starts with an empty tool surface; callers explicitly register sync or async tools (`RegisterTool` / `RegisterAsyncTool` + `CompleteAsyncToolCall`).
+- Each `PieAgent` has isolated conversation state, streaming deltas, steering/follow-up, abort, and deterministic `Dispose()` cleanup.
+
+For full architectural boundaries and PR rules, see `docs/pie-unity-principles.md`.
+
+## Game Use Parameterized Option Input
+
+In addition to discrete action menus, `game_use` options may optionally declare `inputHint` and `inputRequired: true` (see `Skills/game-use/SKILL.md`). When declared, `decisionApi` (`openai-compat` / `openai-responses`) and scripted policies (`{ choice, input }`) pass a validated, bounded string via `context?.input` to `option.run(surface, context)`. Existing discrete-only harnesses remain completely unchanged.
 
 ## Recommended Smoke Test
 

@@ -80,6 +80,7 @@ namespace Pie
             switch (mode)
             {
                 case PieVoiceMode.Clean:
+                case PieVoiceMode.Raw:
                     return "clean";
                 case PieVoiceMode.Compose:
                     return "compose";

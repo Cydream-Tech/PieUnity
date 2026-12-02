@@ -28,9 +28,25 @@ namespace Pie.Editor
     {
         public int callbackOrder => 0;
 
+        private static int ResolveReportSubtarget(BuildSummary summary)
+        {
+            // Unity 2022.3 / 6000.0 BuildSummary does not expose a `subtarget`
+            // member; read it reflectively if present (future Unity or test stubs)
+            // and fall back to EditorUserBuildSettings.standaloneBuildSubtarget.
+            var prop = typeof(BuildSummary).GetProperty("subtarget");
+            if (prop != null && prop.PropertyType == typeof(int))
+                return (int)prop.GetValue(summary);
+            var field = typeof(BuildSummary).GetField("subtarget");
+            if (field != null && field.FieldType == typeof(int))
+                return (int)field.GetValue(summary);
+            return summary.platformGroup == BuildTargetGroup.Standalone
+                ? (int)EditorUserBuildSettings.standaloneBuildSubtarget
+                : 0;
+        }
+
         public void OnPreprocessBuild(BuildReport report)
         {
-            var isServer = PiePuerTSBindingGenerator.IsDedicatedServerSubtarget(report.summary.platformGroup, report.summary.subtarget);
+            var isServer = PiePuerTSBindingGenerator.IsDedicatedServerSubtarget(report.summary.platformGroup, ResolveReportSubtarget(report.summary));
             var target = isServer
                 ? NamedBuildTarget.Server
                 : NamedBuildTarget.FromBuildTargetGroup(report.summary.platformGroup);

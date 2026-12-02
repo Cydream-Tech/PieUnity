@@ -117,7 +117,13 @@ namespace Pie
                 return "{\"refreshed\":true,\"deferred\":true,\"summary\":\"Editor assets refresh deferred to editor idle (play mode).\"}";
             }
             UnityEditor.AssetDatabase.Refresh();
-            return "{\"refreshed\":true,\"summary\":\"Editor assets refreshed.\"}";
+            var editorFocused = UnityEditorInternal.InternalEditorUtility.isApplicationActive;
+            var focusedJson = editorFocused ? "true" : "false";
+            if (!editorFocused && !Application.isBatchMode)
+            {
+                return "{\"refreshed\":false,\"queued\":true,\"editorFocused\":false,\"summary\":\"Editor is unfocused; AssetDatabase.Refresh was queued but Unity may defer import until focus returns. For C# changes without focusing, call unity_recompile with explicit paths.\"}";
+            }
+            return "{\"refreshed\":true,\"editorFocused\":" + focusedJson + ",\"summary\":\"Editor assets refreshed.\"}";
 #else
             return "{\"refreshed\":false,\"summary\":\"Refresh is a no-op in runtime mode.\"}";
 #endif
@@ -228,7 +234,14 @@ namespace Pie
 
         private static string SetTransformJson(PieUnityApplyPayload payload)
         {
+            if (!payload.applyPosition && !payload.applyRotation && !payload.applyScale)
+                throw new InvalidOperationException("set_transform requires at least one of applyPosition, applyRotation, or applyScale to be true.");
+
             var gameObject = ResolveApplyTarget(payload);
+#if UNITY_EDITOR
+            if (!UnityEditor.EditorApplication.isPlaying)
+                UnityEditor.Undo.RecordObject(gameObject.transform, "Pie Set Transform");
+#endif
 
             if (payload.applyPosition)
                 gameObject.transform.position = new Vector3(payload.x, payload.y, payload.z);
@@ -255,16 +268,27 @@ namespace Pie
         {
             var gameObject = ResolveApplyTarget(payload, requireExplicitTarget: true);
             var targetRef = ToRef(gameObject);
+            var deferred = false;
 #if UNITY_EDITOR
-            if (UnityEditor.EditorApplication.isPlaying) UnityEngine.Object.Destroy(gameObject);
-            else UnityEditor.Undo.DestroyObjectImmediate(gameObject);
+            if (UnityEditor.EditorApplication.isPlaying)
+            {
+                UnityEngine.Object.Destroy(gameObject);
+                deferred = true;
+            }
+            else
+            {
+                UnityEditor.Undo.DestroyObjectImmediate(gameObject);
+            }
 #else
             UnityEngine.Object.Destroy(gameObject);
+            deferred = true;
 #endif
             var result = new PieUnityApplyResult
             {
                 action = "destroy_scene_object",
-                summary = "Destroyed scene object " + targetRef.name + ".",
+                summary = deferred
+                    ? "Scheduled deferred destroy for scene object " + targetRef.name + " (takes effect on the next advancing Play frame)."
+                    : "Destroyed scene object " + targetRef.name + ".",
                 target = targetRef,
                 createdRefs = new PieUnityRef[0],
             };
@@ -274,6 +298,10 @@ namespace Pie
         private static string SetActiveJson(PieUnityApplyPayload payload)
         {
             var gameObject = ResolveApplyTarget(payload);
+#if UNITY_EDITOR
+            if (!UnityEditor.EditorApplication.isPlaying)
+                UnityEditor.Undo.RecordObject(gameObject, "Pie Set Active");
+#endif
             gameObject.SetActive(payload.active);
 #if UNITY_EDITOR
             MarkSceneObjectChanged(gameObject);
@@ -300,7 +328,14 @@ namespace Pie
             if (parent == null)
                 throw new InvalidOperationException("Parent object not found.");
 
+#if UNITY_EDITOR
+            if (!UnityEditor.EditorApplication.isPlaying)
+                UnityEditor.Undo.SetTransformParent(gameObject.transform, parent.transform, "Pie Set Parent");
+            else
+                gameObject.transform.SetParent(parent.transform, false);
+#else
             gameObject.transform.SetParent(parent.transform, false);
+#endif
 #if UNITY_EDITOR
             MarkSceneObjectChanged(gameObject);
 #endif
@@ -866,20 +901,46 @@ namespace Pie
         }
 #endif
 
+        private static List<Scene> GetLoadedScenesOrdered(string sceneFilter = null)
+        {
+            var ordered = new List<Scene>();
+            var active = SceneManager.GetActiveScene();
+            var matchesFilter = new Func<Scene, bool>(s =>
+                s.IsValid() && s.isLoaded && (
+                    string.IsNullOrWhiteSpace(sceneFilter)
+                    || string.Equals(s.path, sceneFilter, StringComparison.Ordinal)
+                    || string.Equals(s.name, sceneFilter, StringComparison.Ordinal)));
+
+            if (matchesFilter(active))
+                ordered.Add(active);
+
+            var count = SceneManager.sceneCount;
+            for (var i = 0; i < count; i++)
+            {
+                var candidate = SceneManager.GetSceneAt(i);
+                if (!matchesFilter(candidate))
+                    continue;
+                if (active.IsValid() && candidate == active)
+                    continue;
+                ordered.Add(candidate);
+            }
+            return ordered;
+        }
+
         private static PieUnityRef[] QuerySceneObjects(PieUnityQueryPayload payload)
         {
             var limit = Math.Max(1, payload.limit <= 0 ? 20 : payload.limit);
             var results = new List<PieUnityRef>();
-            var scene = SceneManager.GetActiveScene();
-            if (!scene.IsValid())
-                return new PieUnityRef[0];
-
-            var roots = scene.GetRootGameObjects();
-            for (var i = 0; i < roots.Length; i++)
+            var scenes = GetLoadedScenesOrdered();
+            for (var s = 0; s < scenes.Count && results.Count < limit; s++)
             {
-                CollectMatches(roots[i], payload, results, limit);
-                if (results.Count >= limit)
-                    break;
+                var roots = scenes[s].GetRootGameObjects();
+                for (var i = 0; i < roots.Length; i++)
+                {
+                    CollectMatches(roots[i], payload, results, limit);
+                    if (results.Count >= limit)
+                        break;
+                }
             }
 
             return results.ToArray();
@@ -975,37 +1036,96 @@ namespace Pie
             if (target == null)
                 return null;
 
-            var scene = SceneManager.GetActiveScene();
-            if (!scene.IsValid())
-                return null;
-
-            var roots = scene.GetRootGameObjects();
-            for (var i = 0; i < roots.Length; i++)
+            var scenes = GetLoadedScenesOrdered(target.scene);
+            if (!string.IsNullOrWhiteSpace(target.id))
             {
-                var resolved = ResolveSceneObjectRecursive(roots[i], target);
+                // Instance ID is authoritative when present: never silently fall
+                // back to path/name when an explicit ID is stale, or a mutation
+                // could destroy/edit a different same-named object.
+                var searchScenes = scenes.Count > 0 ? scenes : GetLoadedScenesOrdered();
+                for (var s = 0; s < searchScenes.Count; s++)
+                {
+                    var roots = searchScenes[s].GetRootGameObjects();
+                    for (var i = 0; i < roots.Length; i++)
+                    {
+                        var resolved = ResolveSceneObjectByIdRecursive(roots[i], target.id);
+                        if (resolved != null)
+                            return resolved;
+                    }
+                }
+                return null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(target.path))
+            {
+                var matches = new List<GameObject>(2);
+                for (var s = 0; s < scenes.Count && matches.Count < 2; s++)
+                {
+                    var roots = scenes[s].GetRootGameObjects();
+                    for (var i = 0; i < roots.Length && matches.Count < 2; i++)
+                        CollectSceneObjectsByPathRecursive(roots[i], target.path, matches);
+                }
+                if (matches.Count > 1)
+                    throw new InvalidOperationException($"Ambiguous scene object path '{target.path}'; specify ref.id.");
+                return matches.Count == 1 ? matches[0] : null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(target.name))
+            {
+                var matches = new List<GameObject>(2);
+                for (var s = 0; s < scenes.Count && matches.Count < 2; s++)
+                {
+                    var roots = scenes[s].GetRootGameObjects();
+                    for (var i = 0; i < roots.Length && matches.Count < 2; i++)
+                        CollectSceneObjectsByNameRecursive(roots[i], target.name, matches);
+                }
+                if (matches.Count > 1)
+                    throw new InvalidOperationException($"Ambiguous scene object name '{target.name}'; specify ref.id or ref.path.");
+                return matches.Count == 1 ? matches[0] : null;
+            }
+
+            return null;
+        }
+
+        private static GameObject ResolveSceneObjectByIdRecursive(GameObject gameObject, string id)
+        {
+            if (gameObject == null)
+                return null;
+            if (string.Equals(id, gameObject.GetInstanceID().ToString(), StringComparison.Ordinal))
+                return gameObject;
+
+            var transform = gameObject.transform;
+            for (var i = 0; i < transform.childCount; i++)
+            {
+                var resolved = ResolveSceneObjectByIdRecursive(transform.GetChild(i).gameObject, id);
                 if (resolved != null)
                     return resolved;
             }
             return null;
         }
 
-        private static GameObject ResolveSceneObjectRecursive(GameObject gameObject, PieUnityRef target)
+        private static void CollectSceneObjectsByPathRecursive(GameObject gameObject, string path, List<GameObject> matches)
         {
-            if (gameObject == null)
-                return null;
-
-            if (string.Equals(target.id, gameObject.GetInstanceID().ToString(), StringComparison.Ordinal)
-                || (!string.IsNullOrWhiteSpace(target.path) && string.Equals(target.path, BuildHierarchyPath(gameObject.transform), StringComparison.Ordinal)))
-                return gameObject;
+            if (gameObject == null || matches.Count >= 2)
+                return;
+            if (string.Equals(path, BuildHierarchyPath(gameObject.transform), StringComparison.Ordinal))
+                matches.Add(gameObject);
 
             var transform = gameObject.transform;
-            for (var i = 0; i < transform.childCount; i++)
-            {
-                var resolved = ResolveSceneObjectRecursive(transform.GetChild(i).gameObject, target);
-                if (resolved != null)
-                    return resolved;
-            }
-            return null;
+            for (var i = 0; i < transform.childCount && matches.Count < 2; i++)
+                CollectSceneObjectsByPathRecursive(transform.GetChild(i).gameObject, path, matches);
+        }
+
+        private static void CollectSceneObjectsByNameRecursive(GameObject gameObject, string name, List<GameObject> matches)
+        {
+            if (gameObject == null || matches.Count >= 2)
+                return;
+            if (string.Equals(name, gameObject.name, StringComparison.Ordinal))
+                matches.Add(gameObject);
+
+            var transform = gameObject.transform;
+            for (var i = 0; i < transform.childCount && matches.Count < 2; i++)
+                CollectSceneObjectsByNameRecursive(transform.GetChild(i).gameObject, name, matches);
         }
 
         private static GameObject ResolveSceneObjectByQuery(string nameOrPath)

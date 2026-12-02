@@ -55,6 +55,7 @@ namespace Pie
         private Action<TApi> _fnInit;
         private Action<TApi, float> _fnUpdate;
         private Action<TApi, string> _fnOnKey;
+        private Action<TApi, string> _fnOnKeyUp;
         private Action _fnDispose;
         private readonly Action<float> _resetJsHooks;
 
@@ -113,6 +114,7 @@ namespace Pie
                 globalThis.game_init = undefined;
                 globalThis.game_update = undefined;
                 globalThis.game_onKey = undefined;
+                globalThis.game_onKeyUp = undefined;
                 globalThis.game_dispose = undefined;
             })");
         }
@@ -188,6 +190,7 @@ namespace Pie
                     _fnInit = EvalHook<Action<TApi>>("game_init");
                     _fnUpdate = EvalHook<Action<TApi, float>>("game_update");
                     _fnOnKey = EvalHook<Action<TApi, string>>("game_onKey");
+                    _fnOnKeyUp = EvalHook<Action<TApi, string>>("game_onKeyUp");
                     if (_fnInit == null) throw new Exception("game_init(api) is not defined");
                     _fnInit(api);
                 }
@@ -266,6 +269,18 @@ namespace Pie
             if (failure != null) Fail("onKey", failure);
         }
 
+        /// <summary>Dispatch an optional budgeted key-up hook (e.g. push-to-talk release); failures tear the mod down.</summary>
+        public void DispatchKeyUp(string key)
+        {
+            if (!HasMod || _fnOnKeyUp == null) return;
+            Exception failure = null;
+            ArmGuard(KeyBudgetSeconds);
+            try { _fnOnKeyUp(_api, key); }
+            catch (Exception e) { failure = e; }
+            finally { DisarmGuard(); }
+            if (failure != null) Fail("onKeyUp", failure);
+        }
+
         private void Fail(string phase, Exception e)
         {
             if (e.Message != null && e.Message.Contains(StepBudgetErrorMarker))
@@ -284,6 +299,7 @@ namespace Pie
             _fnInit = null;
             _fnUpdate = null;
             _fnOnKey = null;
+            _fnOnKeyUp = null;
             _fnDispose = null;
         }
 

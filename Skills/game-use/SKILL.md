@@ -21,7 +21,11 @@ For a goal you research the game and produce exactly three things:
 2. **Option space** — the action menu. Each option: a name, a one-sentence
    human description, its facts (where it leads), and a `run` that acts on
    the game (call a method, send input, drive a controller). Illegal options
-   are simply not offered this tick.
+   are simply not offered this tick. For text/parameterized actions (command
+   bars, dialogue, chat), an option may optionally declare `inputHint` (and
+   `inputRequired: true`) — `decisionApi` (`openai-compat` / `openai-responses`)
+   and scripted policies (`{ choice, input }`) then pass the string via
+   `context?.input` inside `run(surface, context)`.
 3. **Status rule** — when the goal is `done`/`failed`, judged on game state
    (a counter, a position, a flag), never on the option history.
 

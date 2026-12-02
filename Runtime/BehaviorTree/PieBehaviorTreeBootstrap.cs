@@ -89,7 +89,7 @@ namespace Pie
                 null,
                 new[]
                 {
-                    new PieUnityParameterDescriptor { name = "treeId", type = "string", required = true },
+                    new PieUnityParameterDescriptor { name = "treeId", type = "string", required = false },
                     new PieUnityParameterDescriptor { name = "id", type = "string", required = false },
                     new PieUnityParameterDescriptor { name = "entries", type = "array", required = true },
                 },
@@ -112,9 +112,11 @@ namespace Pie
 
         private static PieUnityParameterDescriptor[] TreeIdParameters(bool required = true)
         {
+            // Handlers accept either treeId or its legacy alias id (FirstNonEmpty),
+            // so schema validation enforces string types while the handler checks presence.
             return new[]
             {
-                new PieUnityParameterDescriptor { name = "treeId", type = "string", required = required },
+                new PieUnityParameterDescriptor { name = "treeId", type = "string", required = false },
                 new PieUnityParameterDescriptor { name = "id", type = "string", required = false },
             };
         }

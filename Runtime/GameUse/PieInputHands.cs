@@ -229,6 +229,9 @@ namespace Pie.GameUse
             EnsureDriver();
             Enqueue(key.Value, true);
             Enqueue(key.Value, false, framesDelay: 2); // down now, up two frames later
+            // Trailing frame boundary ensures back-to-back Press(sameKey) calls
+            // observe a distinct released frame before the next rising edge.
+            Pending.Enqueue((null, false));
             return Json(true, null);
         }
 
@@ -290,7 +293,7 @@ string keyName)
         public static string HeldKeys()
         {
             var names = new List<string>();
-            foreach (var key in Held) names.Add(key.ToString());
+            foreach (var key in Held) names.Add($"\"{Escape(key.ToString())}\"");
             return $"[{string.Join(",", names)}]";
         }
 
@@ -305,10 +308,14 @@ string keyName)
 
         private static Key? ParseKey(string name)
         {
-            if (string.IsNullOrEmpty(name)) return null;
+            if (string.IsNullOrWhiteSpace(name)) return null;
+            var trimmed = name.Trim();
+            // Reject numeric strings so Enum.TryParse cannot admit arbitrary
+            // out-of-range integer values as Key enums.
+            if (char.IsDigit(trimmed[0]) || trimmed[0] == '-' || trimmed[0] == '+') return null;
             // Accept both Input System names (W, A, Space, UpArrow) and a few
             // friendlier aliases from the field study's vocabulary.
-            switch (name.ToLowerInvariant())
+            switch (trimmed.ToLowerInvariant())
             {
                 case "space": return Key.Space;
                 case "up": case "uparrow": return Key.UpArrow;
@@ -316,7 +323,8 @@ string keyName)
                 case "left": case "leftarrow": return Key.LeftArrow;
                 case "right": case "rightarrow": return Key.RightArrow;
             }
-            return Enum.TryParse<Key>(name, true, out var key) ? key : (Key?)null;
+            if (!Enum.TryParse<Key>(trimmed, true, out var key)) return null;
+            return Enum.IsDefined(typeof(Key), key) && key != Key.None ? key : (Key?)null;
         }
 
         private static string Escape(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t");

@@ -23,6 +23,8 @@ namespace Pie
             internal int State, MessageBytes, MessageCount, SendBytes, SendCount, NextSend;
             internal int MaxMessage, MaxBytes, MaxCount, Timeout, CloseCode = 1000;
             internal string Error = "";
+            internal string ErrorDetail = "";
+            internal string CloseReason = "";
             internal bool Started, Stopped;
             internal long LastReceiveTicks = DateTime.UtcNow.Ticks;
             internal readonly CancellationToken Token;
@@ -71,8 +73,8 @@ namespace Pie
                         using (deadline.Token.Register(() => Fail(c, c.Token.IsCancellationRequested ? "aborted" : "timeout")))
                             await c.Socket.ConnectAsync(c.Url, deadline.Token).ConfigureAwait(false);
                     }
-                    catch (OperationCanceledException) { Fail(c, c.Token.IsCancellationRequested ? "aborted" : "timeout"); return; }
-                    catch { Fail(c, "handshake"); return; }
+                    catch (OperationCanceledException) { Fail(c, c.Token.IsCancellationRequested ? "aborted" : "timeout", c.Token.IsCancellationRequested ? "connect cancelled" : $"connect timed out after {c.Timeout}ms"); return; }
+                    catch (Exception ex) { Fail(c, "handshake", FormatExceptionDetail(ex)); return; }
                 }
                 lock (c.Sync) { if (c.Token.IsCancellationRequested) return; c.State = 1; c.LastReceiveTicks = DateTime.UtcNow.Ticks; }
                 var buffer = new byte[8192];
@@ -85,9 +87,14 @@ namespace Pie
                         {
                             result = await c.Socket.ReceiveAsync(new ArraySegment<byte>(buffer), c.Token).ConfigureAwait(false);
                             Interlocked.Exchange(ref c.LastReceiveTicks, DateTime.UtcNow.Ticks);
-                            if (result.MessageType == WebSocketMessageType.Close) { c.CloseCode = (int)(result.CloseStatus ?? WebSocketCloseStatus.Empty); return; }
-                            if (result.MessageType != WebSocketMessageType.Text) { Fail(c, "protocol"); return; }
-                            if (message.Length + result.Count > c.MaxMessage) { Fail(c, "overflow"); return; }
+                            if (result.MessageType == WebSocketMessageType.Close)
+                            {
+                                c.CloseCode = (int)(result.CloseStatus ?? WebSocketCloseStatus.Empty);
+                                c.CloseReason = ClipDiagnostic(result.CloseStatusDescription);
+                                return;
+                            }
+                            if (result.MessageType != WebSocketMessageType.Text) { Fail(c, "protocol", $"unexpected non-text frame ({result.MessageType})"); return; }
+                            if (message.Length + result.Count > c.MaxMessage) { Fail(c, "overflow", $"incoming frame exceeded {c.MaxMessage} bytes"); return; }
                             message.Write(buffer, 0, result.Count);
                         } while (!result.EndOfMessage);
                         var bytes = (int)message.Length;
@@ -95,22 +102,43 @@ namespace Pie
                         lock (c.Sync)
                         {
                             if (c.Stopped) return;
-                            if (c.MessageCount >= c.MaxCount || c.MessageBytes + bytes > c.MaxBytes) { Fail(c, "overflow"); return; }
+                            if (c.MessageCount >= c.MaxCount || c.MessageBytes + bytes > c.MaxBytes) { Fail(c, "overflow", "incoming message buffer exceeded"); return; }
                             c.MessageCount++; c.MessageBytes += bytes; c.Messages.Enqueue(Tuple.Create(text, bytes));
                         }
                     }
                 }
             }
             catch (OperationCanceledException) { }
-            catch { Fail(c, "protocol"); }
+            catch (Exception ex) { Fail(c, "protocol", FormatExceptionDetail(ex)); }
             finally
             {
                 Stop(c);
             }
         }
-        private static void Fail(Connection c, string kind)
+        private static string ClipDiagnostic(string raw)
         {
-            lock (c.Sync) { if (c.Stopped) return; if (c.Error.Length == 0) c.Error = kind; c.State = 3; }
+            if (string.IsNullOrEmpty(raw)) return "";
+            var cleaned = raw.Replace('\r', ' ').Replace('\n', ' ').Trim();
+            return cleaned.Length > 240 ? cleaned.Substring(0, 240) + "..." : cleaned;
+        }
+        private static string FormatExceptionDetail(Exception ex)
+        {
+            if (ex == null) return "";
+            var inner = ex.InnerException != null ? $" ({ex.InnerException.GetType().Name}: {ex.InnerException.Message})" : "";
+            return ClipDiagnostic($"{ex.GetType().Name}: {ex.Message}{inner}");
+        }
+        private static void Fail(Connection c, string kind, string detail = "")
+        {
+            lock (c.Sync)
+            {
+                if (c.Stopped) return;
+                if (c.Error.Length == 0)
+                {
+                    c.Error = kind;
+                    c.ErrorDetail = ClipDiagnostic(detail);
+                }
+                c.State = 3;
+            }
             Stop(c);
         }
         private static void Stop(Connection c)
@@ -120,8 +148,10 @@ namespace Pie
         }
         public static int GetState(int id) { return Connections.TryGetValue(id, out var c) ? Volatile.Read(ref c.State) : 3; }
         public static string GetErrorKind(int id) { return Connections.TryGetValue(id, out var c) ? c.Error : "closed"; }
+        public static string GetErrorDetail(int id) { return Connections.TryGetValue(id, out var c) ? c.ErrorDetail : ""; }
         public static double GetIdleMilliseconds(int id) { return Connections.TryGetValue(id, out var c) ? (DateTime.UtcNow.Ticks - Interlocked.Read(ref c.LastReceiveTicks)) / (double)TimeSpan.TicksPerMillisecond : 0; }
         public static int GetCloseCode(int id) { return Connections.TryGetValue(id, out var c) ? c.CloseCode : 1000; }
+        public static string GetCloseReason(int id) { return Connections.TryGetValue(id, out var c) ? c.CloseReason : ""; }
         public static string Poll(int id)
         {
             if (!Connections.TryGetValue(id, out var c)) return null;
@@ -152,7 +182,7 @@ namespace Pie
                 await c.Socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, c.Token).ConfigureAwait(false);
                 c.Sends[id] = 1;
             }
-            catch { c.Sends[id] = -1; Fail(c, c.Token.IsCancellationRequested ? "aborted" : "protocol"); }
+            catch (Exception ex) { c.Sends[id] = -1; Fail(c, c.Token.IsCancellationRequested ? "aborted" : "protocol", FormatExceptionDetail(ex)); }
             finally { if (entered) c.SendGate.Release(); lock (c.Sync) { c.SendBytes -= bytes.Length; c.SendCount--; } }
         }
         // Completed send entries are consumed once, preventing per-connection growth.

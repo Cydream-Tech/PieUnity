@@ -156,7 +156,7 @@ namespace Pie
             int id = Interlocked.Increment(ref _nextRequestId);
             var state = new RequestState(id);
             _requests[id] = state;
-            PieDiagnostics.Info($"[PieHttpBridge] Start managed request [{id}] {(method ?? "POST")} {url}");
+            PieDiagnostics.Info($"[PieHttpBridge] Start managed request [{id}] {(method ?? "POST")} {SanitizeUrlForLog(url)}");
 
             state.WorkerTask = Task.Run(() => RunRequestAsync(state, method, url, body, bearerToken, headersJson));
 
@@ -386,20 +386,45 @@ namespace Pie
             int timeoutMs)
         {
             if (string.IsNullOrWhiteSpace(url)) throw new ArgumentException("Fetch URL is required.", nameof(url));
+            var startedTs = System.Diagnostics.Stopwatch.GetTimestamp();
             var normalizedMethod = string.IsNullOrWhiteSpace(method) ? "GET" : method.ToUpperInvariant();
             var parsedHeaders = ParseHeaders(headersJson);
+            var wantKeepAlive = false;
+            foreach (var kv in parsedHeaders)
+            {
+                if (string.Equals(kv.Key, "Connection", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(kv.Value?.Trim(), "keep-alive", StringComparison.OrdinalIgnoreCase))
+                {
+                    wantKeepAlive = true;
+                    break;
+                }
+            }
             var request = (HttpWebRequest)WebRequest.Create(url);
             state.NativeRequest = request;
             request.Method = normalizedMethod;
-            request.ProtocolVersion = HttpVersion.Version10;
+            request.ProtocolVersion = wantKeepAlive ? HttpVersion.Version11 : HttpVersion.Version10;
             request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             request.AllowAutoRedirect = manualRedirect;
             var effectiveTimeout = timeoutMs > 0 ? timeoutMs : 600000;
             request.Timeout = effectiveTimeout;
             request.ReadWriteTimeout = effectiveTimeout;
-            request.KeepAlive = false;
+            request.KeepAlive = wantKeepAlive;
             request.Proxy = null;
             request.ServicePoint.Expect100Continue = false;
+            if (wantKeepAlive && request.ServicePoint.ConnectionLimit < 8)
+                request.ServicePoint.ConnectionLimit = 8;
+
+            using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(state.Cts.Token);
+            deadlineCts.CancelAfter(effectiveTimeout);
+            using var abortReg = deadlineCts.Token.Register(() =>
+            {
+                try { request.Abort(); } catch { }
+            });
+            if (deadlineCts.IsCancellationRequested)
+            {
+                try { request.Abort(); } catch { }
+                deadlineCts.Token.ThrowIfCancellationRequested();
+            }
 
             if (!string.IsNullOrEmpty(bearerToken))
             {
@@ -409,7 +434,8 @@ namespace Pie
             foreach (var kv in parsedHeaders)
             {
                 if (string.Equals(kv.Key, "Authorization", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(kv.Key, "Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                    || string.Equals(kv.Key, "Content-Length", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(kv.Key, "Connection", StringComparison.OrdinalIgnoreCase)) continue;
                 if (string.Equals(kv.Key, "Content-Type", StringComparison.OrdinalIgnoreCase)) { request.ContentType = kv.Value; continue; }
                 if (string.Equals(kv.Key, "Accept", StringComparison.OrdinalIgnoreCase)) { request.Accept = kv.Value; continue; }
                 request.Headers[kv.Key] = kv.Value;
@@ -419,11 +445,13 @@ namespace Pie
             {
                 if (string.IsNullOrEmpty(request.ContentType)) request.ContentType = "application/json";
                 var payload = Encoding.UTF8.GetBytes(body);
+                request.ContentLength = payload.Length;
                 using var requestStream = await request.GetRequestStreamAsync();
-                await requestStream.WriteAsync(payload, 0, payload.Length, state.Cts.Token);
+                await requestStream.WriteAsync(payload, 0, payload.Length, deadlineCts.Token);
             }
 
             using var response = await GetBufferedWebResponseAsync(request);
+            deadlineCts.Token.ThrowIfCancellationRequested();
             Dictionary<string, string> responseHeaders = null;
             if (manualRedirect)
             {
@@ -453,7 +481,7 @@ namespace Pie
                 long totalRead = 0;
                 while (totalRead <= MaxBufferedFetchBytes)
                 {
-                    var read = await stream.ReadAsync(buffer, 0, buffer.Length, state.Cts.Token);
+                    var read = await stream.ReadAsync(buffer, 0, buffer.Length, deadlineCts.Token);
                     if (read <= 0) break;
                     var remaining = MaxBufferedFetchBytes + 1 - totalRead;
                     var keep = (int)Math.Min(read, remaining);
@@ -466,6 +494,13 @@ namespace Pie
                 responseText = DecodeBodyText(buffered, contentTypeHeader);
             }
             var finalUrl = response.ResponseUri?.ToString() ?? url;
+            var elapsedMs = (long)((System.Diagnostics.Stopwatch.GetTimestamp() - startedTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            try
+            {
+                PieDiagnostics.Info(
+                    $"[PieHttpBridge] Complete buffered request {normalizedMethod} {SanitizeUrlForLog(url)} status={(int)response.StatusCode} durationMs={elapsedMs} bytes={observedBytes} truncated={bodyTruncated}");
+            }
+            catch { }
             return BuildFetchTextResponseJson(
                 (int)response.StatusCode,
                 response.StatusDescription ?? string.Empty,
@@ -492,6 +527,7 @@ namespace Pie
                 if (string.IsNullOrWhiteSpace(url))
                     throw new ArgumentException("Fetch URL is required.", nameof(url));
 
+                var startedTs = System.Diagnostics.Stopwatch.GetTimestamp();
                 var normalizedMethod = string.IsNullOrWhiteSpace(method) ? "GET" : method.ToUpperInvariant();
                 var parsedHeaders = ParseHeaders(headersJson);
                 using var request = new HttpRequestMessage(new HttpMethod(normalizedMethod), url);
@@ -606,6 +642,13 @@ namespace Pie
                 }
 
                 var finalUrl = response.RequestMessage?.RequestUri?.ToString() ?? url;
+                var elapsedMs = (long)((System.Diagnostics.Stopwatch.GetTimestamp() - startedTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+                try
+                {
+                    PieDiagnostics.Info(
+                        $"[PieHttpBridge] Complete buffered request {normalizedMethod} {SanitizeUrlForLog(url)} status={(int)response.StatusCode} durationMs={elapsedMs} bytes={observedBytes} truncated={bodyTruncated}");
+                }
+                catch { }
 
                 return BuildFetchTextResponseJson(
                     (int)response.StatusCode,
@@ -1086,9 +1129,10 @@ namespace Pie
             var normalizedMethod = string.IsNullOrWhiteSpace(method) ? "POST" : method.ToUpperInvariant();
             var parsedHeaders = ParseHeaders(headersJson);
 
+            var safeUrl = SanitizeUrlForLog(url);
             try
             {
-                PieDiagnostics.Info($"[PieHttpBridge] Managed HttpClient request [{state.Id}] {normalizedMethod} {url}");
+                PieDiagnostics.Info($"[PieHttpBridge] Managed HttpClient request [{state.Id}] {normalizedMethod} {safeUrl}");
                 await RunHttpClientRequestAsync(
                     state,
                     normalizedMethod,
@@ -1107,12 +1151,12 @@ namespace Pie
                 var errorBody = TryReadWebExceptionBody(ex);
                 state.Error = string.IsNullOrWhiteSpace(errorBody) ? ex.Message : $"HTTP error: {errorBody}";
                 PieDiagnostics.Error(
-                    $"[PieHttpBridge] Request error: {normalizedMethod} {url} failed: {ex.Message} body={ClipForLog(errorBody)}");
+                    $"[PieHttpBridge] Request error: {normalizedMethod} {safeUrl} failed: {ex.Message} body={ClipForLog(errorBody)}");
             }
             catch (Exception ex)
             {
                 state.Error = ex.Message;
-                PieDiagnostics.Error($"[PieHttpBridge] Request error: {normalizedMethod} {url} failed: {ex.Message}");
+                PieDiagnostics.Error($"[PieHttpBridge] Request error: {normalizedMethod} {safeUrl} failed: {ex.Message}");
             }
             finally
             {
@@ -1120,6 +1164,14 @@ namespace Pie
                 // Defensive release: the managed read loop may be paused on the
                 // flow gate when a sibling path completes or fails the request.
                 state.FlowGate.Release();
+                try
+                {
+                    var elapsedMs = (long)((System.Diagnostics.Stopwatch.GetTimestamp() - state.StartedTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+                    var outcome = string.IsNullOrEmpty(state.Error) ? "ok" : "error";
+                    PieDiagnostics.Info(
+                        $"[PieHttpBridge] Complete managed request [{state.Id}] {normalizedMethod} {safeUrl} status={state.StatusCode} durationMs={elapsedMs} estimatedBytes={state.ReceivedBytes} outcome={outcome}");
+                }
+                catch { }
             }
         }
 
@@ -1734,7 +1786,7 @@ namespace Pie
                     state.StatusCode = (int)response.StatusCode;
                     state.Error = $"HTTP {(int)response.StatusCode}: {errorBody}";
                     PieDiagnostics.Warning(
-                        $"[PieHttpBridge] Request failed: {method} {url} status={(int)response.StatusCode} contentType={contentType} body={ClipForLog(errorBody)}");
+                        $"[PieHttpBridge] Request failed: {method} {SanitizeUrlForLog(url)} status={(int)response.StatusCode} contentType={contentType} body={ClipForLog(errorBody)}");
                     return;
                 }
 
@@ -1755,6 +1807,7 @@ namespace Pie
                     var line = await ReadManagedLineAsync(state, reader);
                     if (line == null)
                         break;
+                    Interlocked.Add(ref state.ReceivedBytes, Encoding.UTF8.GetByteCount(line) + 1);
                     EnqueueSseLine(state, line);
                     await ApplyLineBackpressureAsync(state);
                 }
@@ -2142,6 +2195,15 @@ namespace Pie
             }
         }
 
+        private static string SanitizeUrlForLog(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return "<empty-url>";
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return "<invalid-url>";
+            var portPart = uri.IsDefaultPort ? "" : ":" + uri.Port;
+            var querySuffix = string.IsNullOrEmpty(uri.Query) ? "" : "?<redacted>";
+            return $"{uri.Scheme}://{uri.Host}{portPart}{uri.AbsolutePath}{querySuffix}";
+        }
+
         private static string EscapeJson(string value)
         {
             if (string.IsNullOrEmpty(value))
@@ -2377,6 +2439,8 @@ namespace Pie
             public Stream NativeStream = null;
             public HttpResponseMessage ManagedResponse = null;
             public Stream ManagedStream = null;
+            public readonly long StartedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+            public long ReceivedBytes = 0;
             public bool FirstLineLogged = false;
             public int ReceiveDataCallCount = 0;
             public int LoggedLineCount = 0;

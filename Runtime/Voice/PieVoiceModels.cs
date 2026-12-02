@@ -8,6 +8,7 @@ namespace Pie
         Clean,
         Structure,
         Compose,
+        Raw,
     }
 
     public enum PieVoiceContextHint
@@ -61,6 +62,11 @@ namespace Pie
         public string AsrModel = "";
         public string LlmModel = "";
         public int TimeoutSeconds = 120;
+        public PieVoiceBackendPreference Backend = PieVoiceBackendPreference.Auto;
+        public string LocalModelDir = "";
+        public float HotwordsScore = 3.0f;
+        public bool ContinuousMode = false;
+        public float EndpointSilenceSeconds = 0.65f;
     }
 
     [Serializable]
@@ -72,6 +78,8 @@ namespace Pie
         public float MinRecordingSeconds = 0.4f;
         public bool EnableSilenceGate = true;
         public float SilenceRmsThreshold = 0.01f;
+        [NonSerialized] public Action<string> OnPartialText;
+        [NonSerialized] public Action<PieVoiceResult> OnUtterance;
     }
 
     [Serializable]
@@ -108,6 +116,8 @@ namespace Pie
         public string Tone = "";
         public string TargetLanguage = "";
         public float DurationSeconds;
+        public string BackendUsed = "";
+        public int LatencyMs;
 
         public static PieVoiceResult Success(
             string rawText,
@@ -119,7 +129,9 @@ namespace Pie
             string contextHint,
             string tone,
             string targetLanguage,
-            float durationSeconds)
+            float durationSeconds,
+            string backendUsed = "",
+            int latencyMs = 0)
         {
             return new PieVoiceResult
             {
@@ -135,6 +147,8 @@ namespace Pie
                 Tone = tone ?? "",
                 TargetLanguage = targetLanguage ?? "",
                 DurationSeconds = durationSeconds,
+                BackendUsed = backendUsed ?? "",
+                LatencyMs = latencyMs,
             };
         }
 

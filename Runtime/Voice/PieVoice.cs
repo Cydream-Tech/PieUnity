@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,6 +10,140 @@ namespace Pie
     public static class PieVoice
     {
         internal static string ModelsConfigPathOverride;
+
+        private static readonly object LocalTranscriberLock = new object();
+        private static IPieVoiceTranscriber _localTranscriber;
+        private static IPieVoiceSynthesizer _localSynthesizer;
+        private static IPieVoiceAudioCapture _localAudioCapture;
+
+        public static void RegisterLocalTranscriber(IPieVoiceTranscriber transcriber)
+        {
+            lock (LocalTranscriberLock)
+            {
+                _localTranscriber = transcriber;
+            }
+            PieDiagnostics.Verbose($"[PieVoice] local transcriber registered: {transcriber?.Id ?? "(null)"} ready={transcriber?.IsReady ?? false}");
+        }
+
+        public static void UnregisterLocalTranscriber(IPieVoiceTranscriber transcriber)
+        {
+            lock (LocalTranscriberLock)
+            {
+                if (transcriber == null || ReferenceEquals(_localTranscriber, transcriber))
+                    _localTranscriber = null;
+            }
+        }
+
+        public static IPieVoiceTranscriber ActiveLocalTranscriber
+        {
+            get
+            {
+                lock (LocalTranscriberLock)
+                    return _localTranscriber;
+            }
+        }
+
+        public static bool HasReadyLocalTranscriber
+        {
+            get
+            {
+                var local = ActiveLocalTranscriber;
+                return local != null && local.IsReady;
+            }
+        }
+
+        public static void RegisterLocalSynthesizer(IPieVoiceSynthesizer synthesizer)
+        {
+            lock (LocalTranscriberLock)
+            {
+                _localSynthesizer = synthesizer;
+            }
+            PieDiagnostics.Verbose($"[PieVoice] local synthesizer registered: {synthesizer?.Id ?? "(null)"} ready={synthesizer?.IsReady ?? false}");
+        }
+
+        public static void UnregisterLocalSynthesizer(IPieVoiceSynthesizer synthesizer)
+        {
+            lock (LocalTranscriberLock)
+            {
+                if (synthesizer == null || ReferenceEquals(_localSynthesizer, synthesizer))
+                    _localSynthesizer = null;
+            }
+        }
+
+        public static IPieVoiceSynthesizer ActiveLocalSynthesizer
+        {
+            get
+            {
+                lock (LocalTranscriberLock)
+                    return _localSynthesizer;
+            }
+        }
+
+        public static bool HasReadyLocalSynthesizer
+        {
+            get
+            {
+                var local = ActiveLocalSynthesizer;
+                return local != null && local.IsReady;
+            }
+        }
+
+        public static void RegisterLocalAudioCapture(IPieVoiceAudioCapture capture)
+        {
+            lock (LocalTranscriberLock)
+            {
+                _localAudioCapture = capture;
+            }
+            PieDiagnostics.Verbose($"[PieVoice] local audio capture registered: {capture?.Id ?? "(null)"} ready={capture?.IsReady ?? false}");
+        }
+
+        public static void UnregisterLocalAudioCapture(IPieVoiceAudioCapture capture)
+        {
+            lock (LocalTranscriberLock)
+            {
+                if (capture == null || ReferenceEquals(_localAudioCapture, capture))
+                    _localAudioCapture = null;
+            }
+        }
+
+        public static IPieVoiceAudioCapture ActiveLocalAudioCapture
+        {
+            get
+            {
+                lock (LocalTranscriberLock)
+                    return _localAudioCapture;
+            }
+        }
+
+        public static bool HasReadyLocalAudioCapture
+        {
+            get
+            {
+                var capture = ActiveLocalAudioCapture;
+                return capture != null && capture.IsReady;
+            }
+        }
+
+        internal static IPieVoiceAudioCapture ResolveLocalAudioCapture()
+        {
+            var capture = ActiveLocalAudioCapture;
+            return capture != null && capture.IsReady ? capture : null;
+        }
+
+        internal static IPieVoiceTranscriber ResolveLocalTranscriber(PieVoiceOptions options)
+        {
+            if (options != null && options.Backend == PieVoiceBackendPreference.CloudOnly)
+                return null;
+            var local = ActiveLocalTranscriber;
+            return local != null && local.IsReady ? local : null;
+        }
+
+        internal static bool HasCloudCredentials(PieVoiceOptions options)
+        {
+            return options != null
+                && !string.IsNullOrWhiteSpace(options.VirtualKey)
+                && PieVoiceHttpClient.TryNormalizeApiBaseUrl(options.ApiBaseUrl, out _, out _);
+        }
 
         public static bool TryLoadConfiguredOptions(out PieVoiceOptions options)
         {
@@ -65,6 +200,11 @@ namespace Pie
 
         public static void TranscribeFile(PieVoiceFileRequest request, Action<PieVoiceResult> callback)
         {
+            TranscribeFile(request, callback, CancellationToken.None);
+        }
+
+        public static void TranscribeFile(PieVoiceFileRequest request, Action<PieVoiceResult> callback, CancellationToken cancellationToken)
+        {
             PieVoiceRuntimePump.Ensure();
             var normalized = request ?? CreateFileRequest();
             if (!ValidateOptions(normalized, callback))
@@ -80,16 +220,71 @@ namespace Pie
 
             Task.Run(async () =>
             {
+                var sw = Stopwatch.StartNew();
                 try
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var audioBytes = File.ReadAllBytes(normalized.FilePath);
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var local = ResolveLocalTranscriber(normalized);
+                    if (local != null && PieWavEncoder.TryDecodePcm16(audioBytes, out var pcm, out var channels, out var sampleRate))
+                    {
+                        var durationSeconds = sampleRate > 0 && channels > 0
+                            ? pcm.Length / (float)(channels * sampleRate)
+                            : 0.0f;
+                        var localResult = await local.TranscribePcmAsync(pcm, sampleRate, channels, normalized, cancellationToken).ConfigureAwait(false);
+                        sw.Stop();
+                        if (localResult != null)
+                        {
+                            if (localResult.DurationSeconds <= 0.0f)
+                                localResult.DurationSeconds = durationSeconds;
+                            if (string.IsNullOrEmpty(localResult.BackendUsed))
+                                localResult.BackendUsed = local.Id ?? "local";
+                            if (localResult.LatencyMs <= 0)
+                                localResult.LatencyMs = (int)sw.ElapsedMilliseconds;
+                        }
+                        if (localResult != null && (localResult.Ok || localResult.ErrorCode == PieVoiceErrorCode.Cancelled))
+                        {
+                            Dispatch(callback, localResult);
+                            return;
+                        }
+                        if (normalized.Backend == PieVoiceBackendPreference.LocalOnly || !HasCloudCredentials(normalized))
+                        {
+                            Dispatch(callback, localResult ?? PieVoiceResult.Failure(PieVoiceErrorCode.InternalError, "Local voice transcription failed.", durationSeconds));
+                            return;
+                        }
+                        PieDiagnostics.Verbose($"[PieVoice] local file transcribe failed ({localResult?.ErrorMessage}), falling back to cloud");
+                        sw.Restart();
+                    }
+                    else if (normalized.Backend == PieVoiceBackendPreference.LocalOnly)
+                    {
+                        Dispatch(callback, PieVoiceResult.Failure(
+                            PieVoiceErrorCode.InternalError,
+                            local == null
+                                ? BuildMissingLocalTranscriberMessage()
+                                : "Local voice transcription only supports PCM16 WAV files."));
+                        return;
+                    }
+
                     var responseJson = await PieVoiceHttpClient.TranscribeAsync(
                         normalized,
                         audioBytes,
                         string.IsNullOrWhiteSpace(normalized.MimeType) ? "audio/wav" : normalized.MimeType,
                         string.IsNullOrWhiteSpace(normalized.SourceName) ? Path.GetFileName(normalized.FilePath) : normalized.SourceName,
-                        CancellationToken.None);
-                    Dispatch(callback, BuildResultFromResponse(responseJson, 0.0f));
+                        cancellationToken);
+                    sw.Stop();
+                    var cloudResult = BuildResultFromResponse(responseJson, 0.0f);
+                    if (cloudResult.Ok)
+                    {
+                        cloudResult.BackendUsed = "cloud";
+                        cloudResult.LatencyMs = (int)sw.ElapsedMilliseconds;
+                    }
+                    Dispatch(callback, cloudResult);
+                }
+                catch (OperationCanceledException)
+                {
+                    Dispatch(callback, PieVoiceResult.Failure(PieVoiceErrorCode.Cancelled, "File transcription cancelled."));
                 }
                 catch (Exception ex)
                 {
@@ -109,6 +304,29 @@ namespace Pie
             if (TryReadVoiceConfig(out var config))
                 ApplyVoiceConfig(options, config, applyEnumDefaults: false);
 
+            if (options.TimeoutSeconds <= 0)
+                options.TimeoutSeconds = 120;
+
+            var local = ResolveLocalTranscriber(options);
+            if (options.Backend == PieVoiceBackendPreference.LocalOnly)
+            {
+                if (local == null)
+                {
+                    Dispatch(callback, PieVoiceResult.Failure(PieVoiceErrorCode.InternalError, BuildMissingLocalTranscriberMessage()));
+                    return false;
+                }
+                if (PieVoiceHttpClient.TryNormalizeApiBaseUrl(options.ApiBaseUrl, out var optNormalizedUrl, out _))
+                    options.ApiBaseUrl = optNormalizedUrl;
+                return true;
+            }
+
+            if (options.Backend == PieVoiceBackendPreference.Auto && local != null)
+            {
+                if (PieVoiceHttpClient.TryNormalizeApiBaseUrl(options.ApiBaseUrl, out var optNormalizedUrl, out _))
+                    options.ApiBaseUrl = optNormalizedUrl;
+                return true;
+            }
+
             if (!PieVoiceHttpClient.TryNormalizeApiBaseUrl(options.ApiBaseUrl, out var normalizedBaseUrl, out var urlError))
             {
                 Dispatch(callback, PieVoiceResult.Failure(PieVoiceErrorCode.MissingApiBaseUrl, urlError));
@@ -124,10 +342,18 @@ namespace Pie
                 return false;
             }
 
-            if (options.TimeoutSeconds <= 0)
-                options.TimeoutSeconds = 120;
-
             return true;
+        }
+
+        private static string BuildMissingLocalTranscriberMessage()
+        {
+            var registered = ActiveLocalTranscriber;
+            if (registered == null)
+                return "No local voice transcriber is registered. Install com.pie.voice.local and a local ASR model.";
+            var status = string.IsNullOrWhiteSpace(registered.StatusMessage)
+                ? "not ready"
+                : registered.StatusMessage;
+            return $"Local voice transcriber '{registered.Id}' is not ready: {status}";
         }
 
         internal static void Dispatch(Action<PieVoiceResult> callback, PieVoiceResult result)
@@ -197,6 +423,8 @@ namespace Pie
                     || !string.IsNullOrWhiteSpace(v.preserveTerms)
                     || !string.IsNullOrWhiteSpace(v.asrModel)
                     || !string.IsNullOrWhiteSpace(v.llmModel)
+                    || !string.IsNullOrWhiteSpace(v.backend)
+                    || !string.IsNullOrWhiteSpace(v.localModelDir)
                     || v.timeoutSeconds > 0;
                 if (!hasAny)
                     return false;
@@ -240,6 +468,8 @@ namespace Pie
                     options.ContextHint = parsedContextHint;
                 if (TryParseTone(config.tone, out var parsedTone))
                     options.Tone = parsedTone;
+                if (TryParseBackend(config.backend, out var parsedBackend))
+                    options.Backend = parsedBackend;
                 if (!string.IsNullOrWhiteSpace(config.language))
                     options.Language = config.language.Trim();
                 if (config.timeoutSeconds > 0)
@@ -261,6 +491,8 @@ namespace Pie
                 options.AsrModel = config.asrModel.Trim();
             if (string.IsNullOrWhiteSpace(options.LlmModel) && !string.IsNullOrWhiteSpace(config.llmModel))
                 options.LlmModel = config.llmModel.Trim();
+            if (string.IsNullOrWhiteSpace(options.LocalModelDir) && !string.IsNullOrWhiteSpace(config.localModelDir))
+                options.LocalModelDir = config.localModelDir.Trim();
         }
 
         private static bool TryParseMode(string value, out PieVoiceMode mode)
@@ -272,6 +504,26 @@ namespace Pie
                 case "clean": mode = PieVoiceMode.Clean; return true;
                 case "structure": mode = PieVoiceMode.Structure; return true;
                 case "compose": mode = PieVoiceMode.Compose; return true;
+                case "raw": mode = PieVoiceMode.Raw; return true;
+                default: return false;
+            }
+        }
+
+        private static bool TryParseBackend(string value, out PieVoiceBackendPreference backend)
+        {
+            backend = PieVoiceBackendPreference.Auto;
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            switch (value.Trim().ToLowerInvariant())
+            {
+                case "auto": backend = PieVoiceBackendPreference.Auto; return true;
+                case "local":
+                case "local_only":
+                case "localonly":
+                    backend = PieVoiceBackendPreference.LocalOnly; return true;
+                case "cloud":
+                case "cloud_only":
+                case "cloudonly":
+                    backend = PieVoiceBackendPreference.CloudOnly; return true;
                 default: return false;
             }
         }
@@ -328,6 +580,8 @@ namespace Pie
             public string preserveTerms;
             public string asrModel;
             public string llmModel;
+            public string backend;
+            public string localModelDir;
             public int timeoutSeconds;
         }
 
@@ -392,8 +646,82 @@ namespace Pie
                 return;
             }
 
-            var wavBytes = PieWavEncoder.Encode(samples, clip.channels, clip.frequency);
-            UploadBytes(normalized, wavBytes, "audio/wav", normalized.SourceName, durationSeconds, CancellationToken.None, callback);
+            TranscribePcm(normalized, samples, clip.channels, clip.frequency, normalized.SourceName, durationSeconds, CancellationToken.None, callback);
+        }
+
+        internal static void TranscribePcm(
+            PieVoiceOptions options,
+            float[] samples,
+            int channels,
+            int sampleRate,
+            string sourceName,
+            float durationSeconds,
+            CancellationToken cancellationToken,
+            Action<PieVoiceResult> callback)
+        {
+            var local = ResolveLocalTranscriber(options);
+            if (local == null)
+            {
+                if (options != null && options.Backend == PieVoiceBackendPreference.LocalOnly)
+                {
+                    Dispatch(callback, PieVoiceResult.Failure(
+                        PieVoiceErrorCode.InternalError,
+                        BuildMissingLocalTranscriberMessage(),
+                        durationSeconds));
+                    return;
+                }
+                var wavBytes = PieWavEncoder.Encode(samples, channels, sampleRate);
+                UploadBytes(options, wavBytes, "audio/wav", sourceName, durationSeconds, cancellationToken, callback);
+                return;
+            }
+
+            PieDiagnostics.Verbose($"[PieVoice] local pcm transcribe start ({samples?.Length ?? 0} samples, {durationSeconds:F1}s) -> {local.Id}");
+            Task.Run(async () =>
+            {
+                var sw = Stopwatch.StartNew();
+                try
+                {
+                    var localResult = await local.TranscribePcmAsync(samples, sampleRate, channels, options, cancellationToken).ConfigureAwait(false);
+                    sw.Stop();
+                    if (localResult != null)
+                    {
+                        if (localResult.DurationSeconds <= 0.0f)
+                            localResult.DurationSeconds = durationSeconds;
+                        if (string.IsNullOrEmpty(localResult.BackendUsed))
+                            localResult.BackendUsed = local.Id ?? "local";
+                        if (localResult.LatencyMs <= 0)
+                            localResult.LatencyMs = (int)sw.ElapsedMilliseconds;
+                    }
+                    if (localResult != null && (localResult.Ok || localResult.ErrorCode == PieVoiceErrorCode.Cancelled))
+                    {
+                        Dispatch(callback, localResult);
+                        return;
+                    }
+                    if (options.Backend == PieVoiceBackendPreference.LocalOnly || !HasCloudCredentials(options))
+                    {
+                        Dispatch(callback, localResult ?? PieVoiceResult.Failure(PieVoiceErrorCode.InternalError, "Local voice transcription failed.", durationSeconds));
+                        return;
+                    }
+                    PieDiagnostics.Verbose($"[PieVoice] local pcm transcribe failed ({localResult?.ErrorMessage}), falling back to cloud");
+                    var wavBytes = PieWavEncoder.Encode(samples, channels, sampleRate);
+                    UploadBytes(options, wavBytes, "audio/wav", sourceName, durationSeconds, cancellationToken, callback);
+                }
+                catch (OperationCanceledException)
+                {
+                    Dispatch(callback, PieVoiceResult.Failure(PieVoiceErrorCode.Cancelled, "Voice transcription was cancelled.", durationSeconds));
+                }
+                catch (Exception ex)
+                {
+                    if (options.Backend == PieVoiceBackendPreference.Auto && HasCloudCredentials(options))
+                    {
+                        PieDiagnostics.Verbose($"[PieVoice] local pcm transcribe threw ({ex.Message}), falling back to cloud");
+                        var wavBytes = PieWavEncoder.Encode(samples, channels, sampleRate);
+                        UploadBytes(options, wavBytes, "audio/wav", sourceName, durationSeconds, cancellationToken, callback);
+                        return;
+                    }
+                    Dispatch(callback, PieVoiceResult.Failure(PieVoiceErrorCode.InternalError, ex.Message, durationSeconds));
+                }
+            });
         }
 
         internal static void UploadBytes(
@@ -408,6 +736,7 @@ namespace Pie
             PieDiagnostics.Verbose($"[PieVoice] upload start {audioBytes?.Length ?? 0} bytes -> {BuildUploadLogUrl(options)}");
             Task.Run(async () =>
             {
+                var sw = Stopwatch.StartNew();
                 try
                 {
                     var responseJson = await PieVoiceHttpClient.TranscribeAsync(
@@ -416,7 +745,14 @@ namespace Pie
                         mimeType,
                         sourceName,
                         cancellationToken);
-                    Dispatch(callback, BuildResultFromResponse(responseJson, durationSeconds));
+                    sw.Stop();
+                    var result = BuildResultFromResponse(responseJson, durationSeconds);
+                    if (result.Ok)
+                    {
+                        result.BackendUsed = "cloud";
+                        result.LatencyMs = (int)sw.ElapsedMilliseconds;
+                    }
+                    Dispatch(callback, result);
                 }
                 catch (OperationCanceledException)
                 {

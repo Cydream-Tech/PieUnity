@@ -16,7 +16,10 @@
 // JS-side reinstall of a host object cannot leave a stale closure behind.
 
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using UnityEngine;
 using Puerts;
 using static Pie.PieTickPerformanceMonitor;
@@ -27,7 +30,7 @@ using UnityEditor;
 
 namespace Pie
 {
-    public class PieBridge : IDisposable
+    public class PieBridge : IDisposable, IPieAgentHost, IPieDeciderHost
     {
         private JsEnv _jsEnv;
         private bool _isInitialized = false;
@@ -43,18 +46,31 @@ namespace Pie
         private bool _isUnityScriptHostReady = false;
         private bool _isRuntimeHostBridgeReady = false;
         private bool _isRuntimeBridgeReady = false;
+        private bool _isRuntimeAgentsReady = false;
+        private bool _isRuntimeDecidersReady = false;
         private bool _isTypeScriptCompilerReady = false;
+        private int _ownerThreadId = -1;
 
         // Cached JS delegates (bound once per env lifetime; see file header).
         private Action<string, string> _jsHandleCSharpMessage;
         private Func<string, string, string> _jsScriptHostInvoke;
         private Action _jsScriptHostTick;
         private Func<string, string, string> _jsRuntimeHostInvoke;
+        private Func<string, string, string> _jsRuntimeAgentsInvoke;
+        private Func<string, string, string> _jsRuntimeDecidersInvoke;
         private Func<string, string> _jsTypeScriptCompile;
         private Action<int, string> _jsSSEPush;
         private Action<int, int, string> _jsSSEStatus;
         private Action<int, string> _jsSSETerminal;
         private Action<int, string, string> _jsFileComplete;
+
+        private readonly object _runtimeAgentsLock = new object();
+        private readonly Dictionary<string, PieAgent> _runtimeAgents =
+            new Dictionary<string, PieAgent>(StringComparer.Ordinal);
+        private readonly object _runtimeDecidersLock = new object();
+        private readonly Dictionary<string, PieDecider> _runtimeDeciders =
+            new Dictionary<string, PieDecider>(StringComparer.Ordinal);
+        private readonly ConcurrentQueue<Action> _mainThreadActions = new ConcurrentQueue<Action>();
 
         /// <summary>Fired when JS calls pieBridge.sendToUnity(event, jsonData).</summary>
         public event Action<string, string> OnJsEvent;
@@ -63,6 +79,9 @@ namespace Pie
         public bool IsUnityScriptHostReady => IsInitialized && _isUnityScriptHostReady;
         public bool IsRuntimeHostBridgeReady => IsInitialized && _isRuntimeHostBridgeReady;
         public bool IsRuntimeBridgeReady => IsInitialized && _isRuntimeBridgeReady;
+        public bool IsRuntimeAgentsReady => IsInitialized && _isRuntimeAgentsReady;
+        public bool IsRuntimeDecidersReady => IsInitialized && _isRuntimeDecidersReady;
+        public int OwnerThreadId => _ownerThreadId;
         public bool IsTypeScriptCompilerReady => IsInitialized && _isTypeScriptCompilerReady;
         public string LastError => _lastError;
         // PuerTS 2.2.2 uses the stable JsEnv + BackendType.V8 path here.
@@ -73,6 +92,25 @@ namespace Pie
         // Singleton so JS can call back via CS.Pie.PieBridge.Instance
         public static PieBridge Instance { get; private set; }
         public static string LastInitializationError { get; private set; }
+        public string BridgeId { get; } = Guid.NewGuid().ToString("N");
+        private static int _activeBridgeCount;
+        private static PieBridge _sharedBridge;
+        private static int _sharedLeaseCount;
+        private static int _sharedCallerTickDrivers;
+        private static PieBridgeRuntimePump _sharedPump;
+#if UNITY_EDITOR
+        private static bool _editorSharedHooksRegistered;
+#endif
+        private bool _useEditorUpdate;
+        private bool _editorUpdateSubscribed;
+        private int _jsCallbackDepth;
+        private bool _deferredDisposePending;
+        private bool _deferredSharedDispose;
+
+        public PieBridge(bool useEditorUpdate = true)
+        {
+            _useEditorUpdate = useEditorUpdate;
+        }
         private static string _editorConfirmationPolicy = "allow";
         // Editor Chat confirmation posture when no scene PieRunner.ActiveRunner overrides it.
         // Normalizes valid values; invalid explicit values fail conservatively to "confirm".
@@ -96,6 +134,8 @@ namespace Pie
 
         public bool Initialize(string projectRoot = null, PieSettings settings = null)
         {
+            if (_isDisposed)
+                throw new ObjectDisposedException(nameof(PieBridge), "PieBridge instances are single-use and cannot be reinitialized after Dispose.");
             if (_isInitialized)
                 return true;
 
@@ -110,12 +150,19 @@ namespace Pie
                 CreateJsEnvironment(jsContent, projectRoot, settings);
 
 #if UNITY_EDITOR
-                EditorApplication.update += Tick;
+                if (_useEditorUpdate)
+                {
+                    EditorApplication.update += Tick;
+                    _editorUpdateSubscribed = true;
+                }
+                EnsureEditorSharedCleanupHooks();
 #endif
 
                 _isInitialized = true;
+                System.Threading.Interlocked.Increment(ref _activeBridgeCount);
                 Instance = this;
                 RegisterTickPerformanceRpc();
+                RegisterRuntimeAgentToolBridge();
 
                 PieDiagnostics.Info($"PieBridge ready (V8, core.bytes {jsContent.Length} chars)");
                 return true;
@@ -129,6 +176,431 @@ namespace Pie
                 DestroyJsEnvironment();
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Return the active initialized PieBridge (reusing the shared bridge when
+        /// already live) or lazily create a headless shared PieBridge so DevRpc
+        /// script tasks and standalone callers work without opening PieChatWindow.
+        /// Note: callers that hold long-lived resources on the shared bridge (such as
+        /// PieAgent, PieChatWindow, and PieRunner) should use AcquireShared/ReleaseShared
+        /// so no single consumer's teardown destroys another consumer's live agents.
+        /// </summary>
+        public static PieBridge EnsureShared(string projectRoot = null, PieSettings settings = null)
+        {
+            if (_sharedBridge != null && _sharedBridge.IsInitialized)
+                return _sharedBridge;
+
+            if (Instance != null && Instance.IsInitialized)
+                return Instance;
+
+            var useEditorUpdate = false;
+#if UNITY_EDITOR
+            useEditorUpdate = !Application.isPlaying;
+            EnsureEditorSharedCleanupHooks();
+#endif
+            var bridge = new PieBridge(useEditorUpdate: useEditorUpdate);
+            if (!bridge.Initialize(projectRoot, settings))
+            {
+                bridge.Dispose();
+                return null;
+            }
+
+            _sharedBridge = bridge;
+            _sharedLeaseCount = 0;
+            _sharedCallerTickDrivers = 0;
+            SyncSharedPumpState();
+            return bridge;
+        }
+
+        /// <summary>
+        /// Acquire a counted lease on the shared PieBridge. Multiple consumers
+        /// (PieChatWindow, PieRunner, and independent PieAgent instances) share one
+        /// V8 JsEnv; releasing one lease never disposes the bridge while other leases
+        /// remain active. Pass drivenByCallerUpdate:true when the caller pumps Tick()
+        /// from its own MonoBehaviour.Update loop (e.g. PieRunner).
+        /// </summary>
+        public static PieBridge AcquireShared(
+            string projectRoot = null,
+            PieSettings settings = null,
+            bool drivenByCallerUpdate = false)
+        {
+            var bridge = EnsureShared(projectRoot, settings);
+            if (bridge == null || !bridge.IsInitialized)
+                return null;
+
+            if (_sharedBridge == null || !_sharedBridge.IsInitialized)
+                _sharedBridge = bridge;
+
+            if (ReferenceEquals(bridge, _sharedBridge))
+            {
+                bridge._deferredDisposePending = false;
+                bridge._deferredSharedDispose = false;
+                _sharedLeaseCount++;
+                if (drivenByCallerUpdate)
+                    _sharedCallerTickDrivers++;
+                SyncSharedPumpState();
+            }
+            return bridge;
+        }
+
+        /// <summary>
+        /// Release a lease previously obtained from AcquireShared. Disposes the
+        /// shared bridge only when the final lease is released; otherwise transfers
+        /// Tick pumping cleanly back to the shared pump/EditorApplication.update.
+        /// </summary>
+        public static void ReleaseShared(PieBridge bridge, bool wasDrivenByCallerUpdate = false)
+        {
+            if (bridge == null) return;
+            if (!ReferenceEquals(bridge, _sharedBridge))
+            {
+                if (!bridge._isDisposed)
+                    bridge.Dispose();
+                return;
+            }
+
+            if (wasDrivenByCallerUpdate && _sharedCallerTickDrivers > 0)
+                _sharedCallerTickDrivers--;
+            if (_sharedLeaseCount > 0)
+                _sharedLeaseCount--;
+
+            if (_sharedLeaseCount <= 0)
+            {
+                DisposeShared();
+                return;
+            }
+
+            SyncSharedPumpState();
+        }
+
+        /// <summary>
+        /// Notify the shared bridge when a caller-driven ticker (e.g. PieRunner)
+        /// pauses or resumes its MonoBehaviour.Update loop (OnDisable / OnEnable)
+        /// so surviving PieAgents keep ticking without double-ticking.
+        /// </summary>
+        public static void SetCallerTickActive(PieBridge bridge, bool active)
+        {
+            if (bridge == null || !ReferenceEquals(bridge, _sharedBridge) || bridge._isDisposed)
+                return;
+            if (active)
+                _sharedCallerTickDrivers++;
+            else if (_sharedCallerTickDrivers > 0)
+                _sharedCallerTickDrivers--;
+            SyncSharedPumpState();
+        }
+
+        private static void SyncSharedPumpState()
+        {
+            var bridge = _sharedBridge;
+            if (bridge == null || !bridge.IsInitialized)
+            {
+                DetachAndDestroySharedPump();
+                return;
+            }
+
+            var needsInternalPump = _sharedCallerTickDrivers <= 0;
+#if UNITY_EDITOR
+            var isEditMode = !Application.isPlaying;
+            if (isEditMode)
+            {
+                DetachAndDestroySharedPump();
+                bridge.SetEditorUpdateEnabled(needsInternalPump);
+                return;
+            }
+            bridge.SetEditorUpdateEnabled(false);
+#endif
+            if (needsInternalPump)
+                AttachSharedRuntimePump(bridge);
+            else
+                DetachAndDestroySharedPump();
+        }
+
+        private void SetEditorUpdateEnabled(bool enabled)
+        {
+#if UNITY_EDITOR
+            _useEditorUpdate = enabled;
+            if (enabled && !_editorUpdateSubscribed && !_isDisposed)
+            {
+                EditorApplication.update += Tick;
+                _editorUpdateSubscribed = true;
+            }
+            else if (!enabled && _editorUpdateSubscribed)
+            {
+                EditorApplication.update -= Tick;
+                _editorUpdateSubscribed = false;
+            }
+#endif
+        }
+
+        private static void DetachAndDestroySharedPump()
+        {
+            var pump = _sharedPump;
+            _sharedPump = null;
+            if (pump == null) return;
+            pump.Detach();
+            try
+            {
+                if (Application.isPlaying) UnityEngine.Object.Destroy(pump.gameObject);
+                else UnityEngine.Object.DestroyImmediate(pump.gameObject);
+            }
+            catch { /* ignore during teardown */ }
+        }
+
+        public static void DisposeShared()
+        {
+            var bridge = _sharedBridge;
+            if (bridge != null && !bridge._isDisposed && bridge._jsCallbackDepth > 0)
+            {
+                // Never destroy JsEnv while a JS->C# callback frame (e.g. PieAgent.OnTurnEnd)
+                // is still on the native V8 stack. Defer until the outermost JS call returns.
+                bridge._deferredDisposePending = true;
+                bridge._deferredSharedDispose = true;
+                return;
+            }
+
+            DetachAndDestroySharedPump();
+            _sharedLeaseCount = 0;
+            _sharedCallerTickDrivers = 0;
+
+            _sharedBridge = null;
+            if (bridge != null && !bridge._isDisposed)
+            {
+                try { bridge.Dispose(); } catch { /* ignore during teardown */ }
+            }
+        }
+
+        private static void AttachSharedRuntimePump(PieBridge bridge)
+        {
+            if (bridge == null) return;
+            try
+            {
+                if (_sharedPump == null)
+                {
+                    var go = new GameObject("[PieBridgePump]");
+                    go.hideFlags = HideFlags.HideAndDontSave;
+                    if (Application.isPlaying)
+                        UnityEngine.Object.DontDestroyOnLoad(go);
+                    _sharedPump = go.AddComponent<PieBridgeRuntimePump>();
+                }
+                _sharedPump.Attach(bridge);
+            }
+            catch (Exception ex)
+            {
+                PieDiagnostics.Warning($"[PieBridge] Failed to attach shared runtime pump: {ex.Message}");
+            }
+        }
+
+#if UNITY_EDITOR
+        private static void EnsureEditorSharedCleanupHooks()
+        {
+            if (_editorSharedHooksRegistered) return;
+            _editorSharedHooksRegistered = true;
+            AssemblyReloadEvents.beforeAssemblyReload += DisposeShared;
+            EditorApplication.playModeStateChanged += state =>
+            {
+                if (state == PlayModeStateChange.ExitingEditMode || state == PlayModeStateChange.ExitingPlayMode)
+                    DisposeShared();
+            };
+        }
+#endif
+
+        /// <summary>Create an independent reusable PieAgent hosted on this bridge.</summary>
+        public PieAgent CreateAgent(PieAgentOptions options = null)
+        {
+            if (PieBridge.Instance != this)
+                throw new InvalidOperationException("Cannot create PieAgent on a non-active PieBridge instance.");
+            return PieAgent.CreateWithHost(options, this);
+        }
+
+        public PieDecider CreateDecider(PieDeciderOptions options = null)
+        {
+            if (PieBridge.Instance != this)
+                throw new InvalidOperationException("Cannot create PieDecider on a non-active PieBridge instance.");
+            return PieDecider.CreateWithHost(options, this);
+        }
+
+        private void RegisterRuntimeAgentToolBridge()
+        {
+            var owner = this;
+            PieHostBridge.Register("pie.runtime_agent.tool", argsJson =>
+            {
+                if (PieBridge.Instance != owner || owner._isDisposed)
+                    return "{\"ok\":false,\"error\":\"Runtime agent bridge is no longer active.\"}";
+
+                var payload = JsonUtility.FromJson<PieAgent.RuntimeAgentToolInvokePayload>(argsJson ?? "{}")
+                    ?? new PieAgent.RuntimeAgentToolInvokePayload();
+                if (!string.IsNullOrEmpty(payload.bridgeId)
+                    && !string.Equals(payload.bridgeId, owner.BridgeId, StringComparison.Ordinal))
+                {
+                    return "{\"ok\":false,\"error\":\"Stale bridge tool invocation ignored.\"}";
+                }
+                PieAgent target;
+                lock (owner._runtimeAgentsLock)
+                {
+                    owner._runtimeAgents.TryGetValue(payload.agentId ?? "", out target);
+                }
+                if (target == null)
+                    return "{\"ok\":false,\"error\":" + PieAgent.Quote("Runtime agent not registered: " + (payload.agentId ?? "")) + "}";
+
+                return owner.InvokeHostToolCallbackSafe(target, payload.invocationId, payload.toolCallId, payload.toolName, payload.argsJson);
+            });
+        }
+
+        private string InvokeHostToolCallbackSafe(
+            PieAgent target,
+            string invocationId,
+            string toolCallId,
+            string toolName,
+            string argsJson)
+        {
+            _jsCallbackDepth++;
+            try
+            {
+                return target.HandleHostToolInvoke(invocationId, toolCallId, toolName, argsJson);
+            }
+            finally
+            {
+                _jsCallbackDepth--;
+            }
+        }
+
+        private void UnregisterRuntimeAgentToolBridge()
+        {
+            if (PieBridge.Instance != this) return;
+            PieHostBridge.Unregister("pie.runtime_agent.tool");
+        }
+
+        public void RegisterRuntimeAgent(PieAgent agent)
+        {
+            if (agent == null || string.IsNullOrEmpty(agent.AgentId)) return;
+            lock (_runtimeAgentsLock)
+            {
+                _runtimeAgents[agent.AgentId] = agent;
+            }
+        }
+
+        public void UnregisterRuntimeAgent(string agentId, PieAgent agent)
+        {
+            if (string.IsNullOrEmpty(agentId)) return;
+            lock (_runtimeAgentsLock)
+            {
+                if (_runtimeAgents.TryGetValue(agentId, out var existing) && ReferenceEquals(existing, agent))
+                    _runtimeAgents.Remove(agentId);
+            }
+        }
+
+        public void EnqueueMainThread(Action action)
+        {
+            if (action == null || _isDisposed) return;
+            _mainThreadActions.Enqueue(action);
+        }
+
+        private void DrainMainThreadActions()
+        {
+            var guard = 0;
+            while (guard++ < 128 && _mainThreadActions.TryDequeue(out var action))
+            {
+                try { action(); }
+                catch (Exception ex) { PieDiagnostics.Warning($"[PieBridge] Main-thread action failed: {ex.Message}"); }
+            }
+        }
+
+        public string InvokeRuntimeAgents(string method, string argsJson)
+        {
+            if (_jsEnv == null || _isDisposed)
+                throw new InvalidOperationException("PieBridge is not initialized.");
+            if (PieBridge.Instance != this)
+                throw new InvalidOperationException("PieBridge instance is no longer the active runtime owner.");
+
+            RefreshRuntimeAgentsReady();
+            if (!_isRuntimeAgentsReady || _jsRuntimeAgentsInvoke == null)
+                throw new InvalidOperationException("Runtime agent manager is not ready.");
+            try
+            {
+                return _jsRuntimeAgentsInvoke(method ?? "", argsJson ?? "{}");
+            }
+            finally
+            {
+                CompleteDeferredDisposeIfSafe();
+            }
+        }
+
+        public void RegisterRuntimeDecider(PieDecider decider)
+        {
+            if (decider == null || string.IsNullOrEmpty(decider.DeciderId)) return;
+            lock (_runtimeDecidersLock)
+            {
+                _runtimeDeciders[decider.DeciderId] = decider;
+            }
+        }
+
+        public void UnregisterRuntimeDecider(string deciderId, PieDecider decider)
+        {
+            if (string.IsNullOrEmpty(deciderId)) return;
+            lock (_runtimeDecidersLock)
+            {
+                if (_runtimeDeciders.TryGetValue(deciderId, out var existing) && ReferenceEquals(existing, decider))
+                    _runtimeDeciders.Remove(deciderId);
+            }
+        }
+
+        public string InvokeRuntimeDeciders(string method, string argsJson)
+        {
+            if (_ownerThreadId >= 0 && Thread.CurrentThread.ManagedThreadId != _ownerThreadId)
+                throw new InvalidOperationException("PieBridge.InvokeRuntimeDeciders must be called on the Unity owner thread.");
+            if (_jsEnv == null || _isDisposed)
+                throw new InvalidOperationException("PieBridge is not initialized.");
+            if (PieBridge.Instance != this)
+                throw new InvalidOperationException("PieBridge instance is no longer the active runtime owner.");
+
+            RefreshRuntimeDecidersReady();
+            if (!_isRuntimeDecidersReady || _jsRuntimeDecidersInvoke == null)
+                throw new InvalidOperationException("Runtime decider manager is not ready.");
+            try
+            {
+                return _jsRuntimeDecidersInvoke(method ?? "", argsJson ?? "{}");
+            }
+            finally
+            {
+                CompleteDeferredDisposeIfSafe();
+            }
+        }
+
+        private void DisposeAllRuntimeDeciders()
+        {
+            List<PieDecider> snapshot;
+            lock (_runtimeDecidersLock)
+            {
+                snapshot = new List<PieDecider>(_runtimeDeciders.Values);
+                _runtimeDeciders.Clear();
+            }
+            for (var i = 0; i < snapshot.Count; i++)
+            {
+                try { snapshot[i].NotifyBridgeDisposed(); } catch { /* ignore */ }
+            }
+            if (_jsEnv != null && _jsRuntimeDecidersInvoke != null)
+            {
+                try { _jsRuntimeDecidersInvoke("dispose_all", "{}"); } catch { /* ignore */ }
+            }
+        }
+
+        private void DisposeAllRuntimeAgents()
+        {
+            List<PieAgent> snapshot;
+            lock (_runtimeAgentsLock)
+            {
+                snapshot = new List<PieAgent>(_runtimeAgents.Values);
+                _runtimeAgents.Clear();
+            }
+            for (var i = 0; i < snapshot.Count; i++)
+            {
+                try { snapshot[i].NotifyBridgeDisposed(); } catch { /* ignore */ }
+            }
+            if (_jsEnv != null && _jsRuntimeAgentsInvoke != null)
+            {
+                try { _jsRuntimeAgentsInvoke("dispose_all", "{}"); } catch { /* ignore */ }
+            }
+            while (_mainThreadActions.TryDequeue(out _)) { }
         }
 
         private void RegisterTickPerformanceRpc()
@@ -219,12 +691,90 @@ namespace Pie
                 PieDiagnostics.Error($"[PieBridge.SendToJs] Error: {ex.Message}");
                 return false;
             }
+            finally
+            {
+                CompleteDeferredDisposeIfSafe();
+            }
         }
 
-        /// <summary>Called by JS pieBridge.sendToUnity(event, json) — dispatches OnJsEvent.</summary>
+        /// <summary>Called by JS pieBridge.sendToUnity(event, json) — dispatches OnJsEvent or runtime agent/decider events.</summary>
         public void ReceiveFromJs(string eventName, string json)
         {
-            OnJsEvent?.Invoke(eventName, json);
+            _jsCallbackDepth++;
+            try
+            {
+                if (string.Equals(eventName, "runtime_agent_event", StringComparison.Ordinal))
+                {
+                    DispatchRuntimeAgentEvent(json);
+                    return;
+                }
+                if (string.Equals(eventName, "runtime_decider_event", StringComparison.Ordinal))
+                {
+                    DispatchRuntimeDeciderEvent(json);
+                    return;
+                }
+                OnJsEvent?.Invoke(eventName, json);
+            }
+            finally
+            {
+                _jsCallbackDepth--;
+            }
+        }
+
+        private void DispatchRuntimeDeciderEvent(string json)
+        {
+            if (_isDisposed || string.IsNullOrWhiteSpace(json)) return;
+            PieDecider.RuntimeDeciderEventPayload ev;
+            try
+            {
+                ev = JsonUtility.FromJson<PieDecider.RuntimeDeciderEventPayload>(json);
+            }
+            catch (Exception ex)
+            {
+                PieDiagnostics.Warning($"[PieBridge] Failed to parse runtime_decider_event: {ex.Message}");
+                return;
+            }
+            if (ev == null || string.IsNullOrEmpty(ev.deciderId)) return;
+            if (!string.IsNullOrEmpty(ev.bridgeId)
+                && !string.Equals(ev.bridgeId, BridgeId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            PieDecider target;
+            lock (_runtimeDecidersLock)
+            {
+                _runtimeDeciders.TryGetValue(ev.deciderId, out target);
+            }
+            target?.HandleEvent(ev);
+        }
+
+        private void DispatchRuntimeAgentEvent(string json)
+        {
+            if (_isDisposed || string.IsNullOrWhiteSpace(json)) return;
+            PieAgent.RuntimeAgentEventPayload ev;
+            try
+            {
+                ev = JsonUtility.FromJson<PieAgent.RuntimeAgentEventPayload>(json);
+            }
+            catch (Exception ex)
+            {
+                PieDiagnostics.Warning($"[PieBridge] Failed to parse runtime_agent_event: {ex.Message}");
+                return;
+            }
+            if (ev == null || string.IsNullOrEmpty(ev.agentId)) return;
+            if (!string.IsNullOrEmpty(ev.bridgeId)
+                && !string.Equals(ev.bridgeId, BridgeId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            PieAgent target;
+            lock (_runtimeAgentsLock)
+            {
+                _runtimeAgents.TryGetValue(ev.agentId, out target);
+            }
+            target?.HandleEvent(ev);
         }
 
         public string InvokeUnityScriptHost(string method, string argsJson)
@@ -263,23 +813,51 @@ namespace Pie
         public void Dispose()
         {
             if (_isDisposed) return;
+            if (_jsCallbackDepth > 0)
+            {
+                // Defer JsEnv teardown until the active JS->C# callback frame unwinds.
+                _deferredDisposePending = true;
+                return;
+            }
+            _deferredDisposePending = false;
+            _deferredSharedDispose = false;
             _isDisposed = true;
+            var wasInitialized = _isInitialized;
+            var wasOwner = Instance == this;
+            var remaining = wasInitialized ? System.Threading.Interlocked.Decrement(ref _activeBridgeCount) : System.Threading.Volatile.Read(ref _activeBridgeCount);
             TickPerformance.Dispose();
 
 #if UNITY_EDITOR
-            EditorApplication.update -= Tick;
+            if (_editorUpdateSubscribed)
+            {
+                EditorApplication.update -= Tick;
+                _editorUpdateSubscribed = false;
+            }
 #endif
 
-            // Domain reload can happen while a streaming request is still in flight.
-            // Cancel all background bridge work before tearing down JsEnv so old-domain
-            // tasks do not block assembly reload.
-            PieHttpBridge.CancelAllRequests();
-            PieWebSocketBridge.CancelAll();
-            PieFileBridge.CancelAllRequests();
+            // Only cancel process-global transport/file work when this bridge is
+            // the active owner or the last live bridge — never let a background
+            // Chat teardown abort an active PieRunner's in-flight requests.
+            if (wasOwner || remaining <= 0)
+            {
+                PieHttpBridge.CancelAllRequests();
+                PieWebSocketBridge.CancelAll();
+                PieFileBridge.CancelAllRequests();
+            }
 
+            DisposeAllRuntimeDeciders();
+            DisposeAllRuntimeAgents();
             DestroyJsEnvironment();
 
+            UnregisterRuntimeAgentToolBridge();
             UnregisterTickPerformanceRpc();
+            if (_sharedBridge == this)
+            {
+                _sharedBridge = null;
+                _sharedLeaseCount = 0;
+                _sharedCallerTickDrivers = 0;
+                DetachAndDestroySharedPump();
+            }
             if (Instance == this) Instance = null;
             PieDiagnostics.Info("[PieBridge] Disposed");
         }
@@ -291,6 +869,21 @@ namespace Pie
         /// </summary>
         public PieTickPerformanceMonitor TickPerformance { get; } = new PieTickPerformanceMonitor();
 
+        private void CompleteDeferredDisposeIfSafe()
+        {
+            if (_isDisposed || !_deferredDisposePending || _jsCallbackDepth > 0) return;
+            _deferredDisposePending = false;
+            var shared = _deferredSharedDispose;
+            _deferredSharedDispose = false;
+            if (shared)
+            {
+                if (ReferenceEquals(_sharedBridge, this) && _sharedLeaseCount <= 0)
+                    DisposeShared();
+                return;
+            }
+            Dispose();
+        }
+
         /// <summary>Drive JS microtasks and SSE delivery from a host update loop.</summary>
         public void Tick()
         {
@@ -298,6 +891,8 @@ namespace Pie
 
             try
             {
+                DrainMainThreadActions();
+                if (_isDisposed || _deferredDisposePending) return;
                 TickPerformance.BeginTick();
                 // Pump Unity-backed async bridges before ticking JS so queued data
                 // is visible to the same frame's microtasks and event handlers.
@@ -312,30 +907,35 @@ namespace Pie
                     PieHttpBridge.PumpActiveRequests();
                 }
                 finally { TickPerformance.EndSegment(); }
+                if (_isDisposed || _deferredDisposePending) return;
                 try
                 {
                     TickPerformance.BeginSegment(SegmentSse);
                     PushSSEData();
                 }
                 finally { TickPerformance.EndSegment(); }
+                if (_isDisposed || _deferredDisposePending) return;
                 try
                 {
                     TickPerformance.BeginSegment(SegmentFile);
                     PushFileData();
                 }
                 finally { TickPerformance.EndSegment(); }
+                if (_isDisposed || _deferredDisposePending) return;
                 try
                 {
                     TickPerformance.BeginSegment(SegmentHost);
                     _jsScriptHostTick?.Invoke();
                 }
                 finally { TickPerformance.EndSegment(); }
+                if (_isDisposed || _deferredDisposePending) return;
                 try
                 {
                     TickPerformance.BeginSegment(SegmentReady);
                     RefreshBridgeReadiness();
                 }
                 finally { TickPerformance.EndSegment(); }
+                if (_isDisposed || _deferredDisposePending) return;
                 try
                 {
                     TickPerformance.BeginSegment(SegmentJs);
@@ -347,7 +947,11 @@ namespace Pie
             {
                 PieDiagnostics.Error($"[PieBridge.Tick] {ex.Message}");
             }
-            finally { TickPerformance.EndTick(); }
+            finally
+            {
+                TickPerformance.EndTick();
+                CompleteDeferredDisposeIfSafe();
+            }
         }
 
         // ─────────────────────────────────────────────────────────────────────
@@ -357,6 +961,7 @@ namespace Pie
         private void CreateJsEnvironment(string jsContent, string projectRoot, PieSettings settings)
         {
             PieDiagnostics.Verbose("Creating JsEnv (PuerTS 2.2.2 BackendType.V8)...");
+            _ownerThreadId = Thread.CurrentThread.ManagedThreadId;
             _jsEnv = new JsEnv(new DefaultLoader(), -1, BackendType.V8, IntPtr.Zero, IntPtr.Zero);
             RegisterDelegateSignatures();
 
@@ -422,6 +1027,16 @@ namespace Pie
                 "(function(){var h=globalThis.__pieUnityScriptHost;return h&&typeof h.tick==='function'" +
                 "?function(){globalThis.__pieUnityScriptHost.tick();}:null;})()");
             _isUnityScriptHostReady = _jsScriptHostInvoke != null && _jsScriptHostTick != null;
+
+            _jsRuntimeAgentsInvoke = _jsEnv.Eval<Func<string, string, string>>(
+                "(function(){var m=globalThis.__pieRuntimeAgents;return m&&typeof m.invoke==='function'" +
+                "?function(fn,a){return globalThis.__pieRuntimeAgents.invoke(fn,a);}:null;})()");
+            _isRuntimeAgentsReady = _jsRuntimeAgentsInvoke != null;
+
+            _jsRuntimeDecidersInvoke = _jsEnv.Eval<Func<string, string, string>>(
+                "(function(){var m=globalThis.__pieRuntimeDeciders;return m&&typeof m.invoke==='function'" +
+                "?function(fn,a){return globalThis.__pieRuntimeDeciders.invoke(fn,a);}:null;})()");
+            _isRuntimeDecidersReady = _jsRuntimeDecidersInvoke != null;
         }
 
         private void DestroyJsEnvironment()
@@ -440,6 +1055,8 @@ namespace Pie
             _jsScriptHostInvoke = null;
             _jsScriptHostTick = null;
             _jsRuntimeHostInvoke = null;
+            _jsRuntimeAgentsInvoke = null;
+            _jsRuntimeDecidersInvoke = null;
             _jsTypeScriptCompile = null;
             _jsSSEPush = null;
             _jsSSEStatus = null;
@@ -448,6 +1065,8 @@ namespace Pie
             _isUnityScriptHostReady = false;
             _isRuntimeHostBridgeReady = false;
             _isRuntimeBridgeReady = false;
+            _isRuntimeAgentsReady = false;
+            _isRuntimeDecidersReady = false;
             _isTypeScriptCompilerReady = false;
             PieUnityCapabilityRegistry.ResetRuntimeHosts();
         }
@@ -641,6 +1260,23 @@ namespace Pie
             _isTypeScriptCompilerReady = true;
         }
 
+        /// <summary>
+        /// Notify the JS runtime that Unity transitioned between Edit Mode and Play Mode
+        /// (especially relevant when Enter Play Mode Options disables Domain Reload).
+        /// </summary>
+        public void NotifyPlayModeChanged()
+        {
+            if (!_isInitialized || _isDisposed || PieBridge.Instance != this)
+                return;
+            var liveIsEditor = GetLiveIsEditor();
+            SendToJs("play_mode_changed", liveIsEditor ? "{\"isEditor\":true}" : "{\"isEditor\":false}");
+        }
+
+        public static bool GetLiveIsEditor()
+        {
+            return ComputeIsEditorForFileTools();
+        }
+
         private void InjectPieBridge(string projectRoot, PieSettings settings)
         {
             var isEditor = false;
@@ -668,8 +1304,11 @@ namespace Pie
             var initCode = $@"
 (function() {{
     globalThis.pieBridge = {{
+        bridgeId: {JsonString(BridgeId)},
         projectRoot: {JsonString(projectRoot)},
-        isEditor: {isEditorJs},
+        get isEditor() {{
+            try {{ return Boolean(CS.Pie.PieBridge.GetLiveIsEditor()); }} catch (e) {{ return {isEditorJs}; }}
+        }},
         extensionSearchPathsJson: {extensionSearchPathsJson},
         skillSearchPathsJson: {skillSearchPathsJson},
         fileToolRootsJson: {fileToolRootsJson},
@@ -925,11 +1564,63 @@ namespace Pie
             }
         }
 
+        private void RefreshRuntimeAgentsReady()
+        {
+            if (_jsEnv == null || _isDisposed)
+            {
+                _isRuntimeAgentsReady = false;
+                return;
+            }
+            if (_isRuntimeAgentsReady && _jsRuntimeAgentsInvoke != null)
+                return;
+
+            try
+            {
+                _jsRuntimeAgentsInvoke = _jsEnv.Eval<Func<string, string, string>>(
+                    "(function(){var m=globalThis.__pieRuntimeAgents;return m&&typeof m.invoke==='function'" +
+                    "?function(fn,a){return globalThis.__pieRuntimeAgents.invoke(fn,a);}:null;})()");
+                _isRuntimeAgentsReady = _jsRuntimeAgentsInvoke != null;
+            }
+            catch (Exception ex)
+            {
+                _isRuntimeAgentsReady = false;
+                _jsRuntimeAgentsInvoke = null;
+                PieDiagnostics.Warning($"[PieBridge] Failed to probe runtime agent manager readiness: {ex.Message}");
+            }
+        }
+
+        private void RefreshRuntimeDecidersReady()
+        {
+            if (_jsEnv == null || _isDisposed)
+            {
+                _isRuntimeDecidersReady = false;
+                return;
+            }
+            if (_isRuntimeDecidersReady && _jsRuntimeDecidersInvoke != null)
+                return;
+
+            try
+            {
+                _jsRuntimeDecidersInvoke = _jsEnv.Eval<Func<string, string, string>>(
+                    "(function(){var m=globalThis.__pieRuntimeDeciders;return m&&typeof m.invoke==='function'" +
+                    "?function(fn,a){return globalThis.__pieRuntimeDeciders.invoke(fn,a);}:null;})()");
+                _isRuntimeDecidersReady = _jsRuntimeDecidersInvoke != null;
+            }
+            catch (Exception ex)
+            {
+                _isRuntimeDecidersReady = false;
+                _jsRuntimeDecidersInvoke = null;
+                PieDiagnostics.Warning($"[PieBridge] Failed to probe runtime decider manager readiness: {ex.Message}");
+            }
+        }
+
         private void RefreshBridgeReadiness()
         {
             RefreshUnityScriptHostReady();
             RefreshRuntimeHostBridgeReady();
             RefreshRuntimeBridgeReady();
+            RefreshRuntimeAgentsReady();
+            RefreshRuntimeDecidersReady();
         }
 
         private const int MAX_LINES_PER_FRAME = 3;
@@ -994,6 +1685,11 @@ namespace Pie
 
         private void PushSSEData()
         {
+            // Only the active owning bridge pumps global HTTP completions so an
+            // overlapping Editor Chat bridge cannot steal SSE chunks belonging
+            // to an active PieRunner (or vice versa).
+            if (Instance != this)
+                return;
             // One aggregate budget for the whole frame across every active
             // request — restarting per request would give N streams N fresh
             // budgets in one frame. Restarted once per pump (per frame) so
@@ -1072,6 +1768,8 @@ namespace Pie
 
         private void PushFileData()
         {
+            if (Instance != this)
+                return;
             foreach (var reqId in PieFileBridge.GetActiveRequestIds())
             {
                 EnsureFileDelegateBound();
@@ -1132,6 +1830,40 @@ namespace Pie
                 || value == "true"
                 || value == "false"
                 || value == "null";
+        }
+    }
+
+    internal sealed class PieBridgeRuntimePump : MonoBehaviour
+    {
+        private PieBridge _bridge;
+
+        public void Attach(PieBridge bridge)
+        {
+            _bridge = bridge;
+        }
+
+        public void Detach()
+        {
+            _bridge = null;
+        }
+
+        private void Update()
+        {
+            if (_bridge != null && _bridge.IsInitialized)
+                _bridge.Tick();
+        }
+
+        private void OnApplicationQuit()
+        {
+            PieBridge.DisposeShared();
+        }
+
+        private void OnDestroy()
+        {
+            var bridge = _bridge;
+            _bridge = null;
+            if (bridge != null && bridge.IsInitialized)
+                PieBridge.DisposeShared();
         }
     }
 }

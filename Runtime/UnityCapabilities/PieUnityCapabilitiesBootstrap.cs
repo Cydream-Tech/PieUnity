@@ -648,6 +648,8 @@ namespace Pie
         {
             var bridge = PieBridge.Instance;
             if (bridge == null || !bridge.IsInitialized)
+                bridge = PieBridge.EnsureShared();
+            if (bridge == null || !bridge.IsInitialized)
                 throw new InvalidOperationException("Unity script host is not initialized.");
 
             return bridge.InvokeUnityScriptHost(method, argsJson ?? "{}");

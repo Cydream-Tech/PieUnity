@@ -3,13 +3,14 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using Pie;
+using Unity.Collections;
 using UnityEditor;
 using UnityEditor.Media;
 using UnityEngine;
 
 namespace Pie.Editor
 {
-    /// <summary>Bounded, silent capture of completed Game View frames, including screen-space UI.</summary>
+    /// <summary>Bounded capture of completed Game View frames (including screen-space UI) with optional Play Mode AudioListener AAC audio.</summary>
     internal static class PieGameViewMovie
     {
         internal const double MinDurationSeconds = 0.25;
@@ -26,6 +27,7 @@ namespace Pie.Editor
         private const long MaxSourcePixels = 8192L * 8192L;
         private const double CleanupGraceSeconds = 5.0;
         private const int RetainedTerminalJobs = 16;
+        private const int MaxRetainedCaptureFiles = 16;
 
         [Serializable]
         private sealed class Request
@@ -35,6 +37,7 @@ namespace Pie.Editor
             public float durationSeconds = (float)DefaultDurationSeconds;
             public int frameRate = DefaultFrameRate;
             public int maxWidth = DefaultMaxWidth;
+            public bool includeAudio = true;
         }
 
         [Serializable]
@@ -48,6 +51,10 @@ namespace Pie.Editor
             public bool hasAudio = false;
             public string container = "mp4";
             public string videoCodec = "h264";
+            public string audioCodec = "";
+            public int audioSampleRate;
+            public int audioChannels;
+            public long audioSamplesEncoded;
             public string outputPath = "";
             public float requestedDurationSeconds;
             public float encodedDurationSeconds;
@@ -69,6 +76,8 @@ namespace Pie.Editor
             internal RenderTexture EncoderFrame;
             internal Texture2D Readback;
             internal EndOfFramePump Pump;
+            internal AudioCaptureTap AudioTap;
+            internal bool IncludeAudioRequested;
             internal double StartedEditorTime;
             internal double NextFrameEditorTime;
             internal double DeadlineEditorTime;
@@ -78,6 +87,93 @@ namespace Pie.Editor
             internal int SourceHeight;
             internal bool CaptureDue;
             internal bool Disposed;
+        }
+
+        private sealed class AudioCaptureTap : MonoBehaviour
+        {
+            private readonly object _lock = new object();
+            private readonly Queue<float[]> _chunks = new Queue<float[]>();
+            private int _bufferedFloats;
+            private int _maxBufferedFloats = 48000 * 2 * 4;
+            private int _targetChannels = 2;
+            private volatile bool _capturing;
+
+            internal void BeginCapture(int targetChannels, int sampleRate)
+            {
+                lock (_lock)
+                {
+                    _chunks.Clear();
+                    _bufferedFloats = 0;
+                    _targetChannels = Math.Max(1, targetChannels);
+                    _maxBufferedFloats = Math.Max(48000, sampleRate) * _targetChannels * 4;
+                    _capturing = true;
+                }
+            }
+
+            internal void StopCapture()
+            {
+                _capturing = false;
+            }
+
+            internal int DrainInto(List<float[]> destination)
+            {
+                var total = 0;
+                lock (_lock)
+                {
+                    while (_chunks.Count > 0)
+                    {
+                        var chunk = _chunks.Dequeue();
+                        destination.Add(chunk);
+                        total += chunk.Length;
+                    }
+                    _bufferedFloats = 0;
+                }
+                return total;
+            }
+
+            private void OnAudioFilterRead(float[] data, int channels)
+            {
+                if (!_capturing || data == null || data.Length == 0 || channels <= 0) return;
+                var targetCh = _targetChannels;
+                float[] copy;
+                if (channels == targetCh)
+                {
+                    copy = new float[data.Length];
+                    Array.Copy(data, copy, data.Length);
+                }
+                else
+                {
+                    var frames = data.Length / channels;
+                    if (frames <= 0) return;
+                    copy = new float[frames * targetCh];
+                    for (var f = 0; f < frames; f++)
+                    {
+                        var srcBase = f * channels;
+                        var dstBase = f * targetCh;
+                        if (channels == 1)
+                        {
+                            var s = data[srcBase];
+                            for (var c = 0; c < targetCh; c++) copy[dstBase + c] = s;
+                        }
+                        else
+                        {
+                            for (var c = 0; c < targetCh; c++)
+                                copy[dstBase + c] = data[srcBase + (c < channels ? c : channels - 1)];
+                        }
+                    }
+                }
+                lock (_lock)
+                {
+                    if (!_capturing) return;
+                    _chunks.Enqueue(copy);
+                    _bufferedFloats += copy.Length;
+                    while (_bufferedFloats > _maxBufferedFloats && _chunks.Count > 1)
+                    {
+                        var dropped = _chunks.Dequeue();
+                        _bufferedFloats -= dropped.Length;
+                    }
+                }
+            }
         }
 
         private sealed class EndOfFramePump : MonoBehaviour
@@ -104,7 +200,7 @@ namespace Pie.Editor
             PieUnityCapabilityRegistry.RegisterTool(
                 "unity_game_view_movie",
                 "unity.capture",
-                "Operate a bounded silent MP4 recording sourced only from completed Play Mode Game View frames, including rendered screen-space UI (not Editor chrome or overlays). start returns immediately; status and stop require the recordingId returned by start.",
+                "Operate a bounded MP4 recording sourced only from completed Play Mode Game View frames, including rendered screen-space UI (not Editor chrome or overlays) and optional Play Mode AudioListener AAC audio (includeAudio defaults to true). start returns immediately; status and stop require the recordingId returned by start.",
                 "editor", false, false, null,
                 new[]
                 {
@@ -113,15 +209,16 @@ namespace Pie.Editor
                     new PieUnityParameterDescriptor { name = "durationSeconds", type = "number", required = false },
                     new PieUnityParameterDescriptor { name = "frameRate", type = "integer", required = false },
                     new PieUnityParameterDescriptor { name = "maxWidth", type = "integer", required = false },
+                    new PieUnityParameterDescriptor { name = "includeAudio", type = "boolean", required = false },
                 },
                 OperateJson,
                 capabilityKind: "capture",
                 writeScope: "Library/Pie/Captures",
-                returns: "Honest status. outputPath is empty while recording or on failure, and is an owned absolute MP4 path only after successful finalization.",
+                returns: "Honest status. outputPath is empty while recording or on failure, and is an owned absolute MP4 path only after successful finalization. hasAudio is true only when an AAC audio track was actually attached and encoded.",
                 recommendedWorkflow: "Start once, retain recordingId, poll status with that id until terminal, or stop with that id to finalize early.",
                 examples: new[]
                 {
-                    "{\"action\":\"start\",\"durationSeconds\":5,\"frameRate\":15,\"maxWidth\":1280}",
+                    "{\"action\":\"start\",\"durationSeconds\":5,\"frameRate\":15,\"maxWidth\":1280,\"includeAudio\":true}",
                     "{\"action\":\"status\",\"recordingId\":\"<id>\"}",
                     "{\"action\":\"stop\",\"recordingId\":\"<id>\"}",
                 },
@@ -170,7 +267,8 @@ namespace Pie.Editor
             };
             var recording = new Recording
             {
-                Status = status, StartedEditorTime = now, NextFrameEditorTime = now,
+                Status = status, IncludeAudioRequested = request.includeAudio,
+                StartedEditorTime = now, NextFrameEditorTime = now,
                 DeadlineEditorTime = now + duration + CleanupGraceSeconds,
                 TargetFrames = Math.Max(1, (int)Math.Ceiling(duration * frameRate)),
                 RequestedMaxWidth = maxWidth,
@@ -181,6 +279,16 @@ namespace Pie.Editor
                 var pumpObject = new GameObject("Pie Game View Movie End-Of-Frame Pump");
                 pumpObject.hideFlags = HideFlags.HideAndDontSave;
                 recording.Pump = pumpObject.AddComponent<EndOfFramePump>();
+                if (recording.IncludeAudioRequested)
+                {
+                    var listener = FindActiveAudioListener();
+                    if (listener != null)
+                    {
+                        var tap = listener.gameObject.AddComponent<AudioCaptureTap>();
+                        tap.hideFlags = HideFlags.HideAndDontSave;
+                        recording.AudioTap = tap;
+                    }
+                }
                 recording.Status.outputPath = pendingOutputPath; // private until the returned snapshot below is sanitized
                 _active = recording;
                 var result = Clone(status);
@@ -202,6 +310,8 @@ namespace Pie.Editor
             var now = EditorApplication.timeSinceStartup;
             if (now >= recording.DeadlineEditorTime) { Finish(recording, "failed", "CAPTURE_TIMEOUT: recording exceeded its bounded cleanup deadline.", true); return; }
             if (!EditorApplication.isPlaying || EditorApplication.isPaused) { Finish(recording, "failed", "CAPTURE_FAILED: Play Mode ended or paused during recording.", true); return; }
+            try { DrainAudioSamples(recording); }
+            catch (Exception ex) { Finish(recording, "failed", "CAPTURE_FAILED: " + ex.Message, true); return; }
             if (recording.Status.framesEncoded >= recording.TargetFrames ||
                 (now - recording.StartedEditorTime >= recording.Status.requestedDurationSeconds && !recording.CaptureDue))
             { Finish(recording, "completed", "", false); return; }
@@ -242,6 +352,7 @@ namespace Pie.Editor
                 recording.Readback.Apply(false, false);
                 if (!recording.Encoder.AddFrame(recording.Readback))
                     throw new InvalidOperationException("Unity MediaEncoder rejected a Game View frame.");
+                DrainAudioSamples(recording);
                 recording.Status.framesEncoded++;
                 recording.Status.encodedDurationSeconds = recording.Status.framesEncoded / (float)recording.Status.frameRate;
                 recording.Status.wallDurationSeconds = (float)(EditorApplication.timeSinceStartup - recording.StartedEditorTime);
@@ -278,14 +389,79 @@ namespace Pie.Editor
                 height = (uint)height, includeAlpha = false,
             };
 #endif
-            PieDiagnostics.Info("[PieGameViewMovie] Initializing native " + sourceWidth + "x" + sourceHeight + " to " + width + "x" + height + " @ " + recording.Status.frameRate + "fps: " + recording.Status.outputPath);
-            recording.Encoder = new MediaEncoder(recording.Status.outputPath, attributes);
+            PieDiagnostics.Info("[PieGameViewMovie] Initializing native " + sourceWidth + "x" + sourceHeight + " to " + width + "x" + height + " @ " + recording.Status.frameRate + "fps (audio=" + (recording.AudioTap != null) + "): " + recording.Status.outputPath);
+            if (recording.AudioTap != null)
+            {
+                var sampleRate = Math.Max(8000, AudioSettings.outputSampleRate);
+                const int channelCount = 2;
+                var audioAttributes = new AudioTrackAttributes
+                {
+                    sampleRate = new MediaRational(sampleRate),
+                    channelCount = (ushort)channelCount,
+                    language = "",
+                };
+                recording.Encoder = new MediaEncoder(recording.Status.outputPath, attributes, audioAttributes);
+                recording.Status.hasAudio = true;
+                recording.Status.audioCodec = "aac";
+                recording.Status.audioSampleRate = sampleRate;
+                recording.Status.audioChannels = channelCount;
+                recording.AudioTap.BeginCapture(channelCount, sampleRate);
+            }
+            else
+            {
+                recording.Encoder = new MediaEncoder(recording.Status.outputPath, attributes);
+                recording.Status.hasAudio = false;
+                recording.Status.audioCodec = "";
+            }
             recording.SourceWidth = sourceWidth;
             recording.SourceHeight = sourceHeight;
             recording.EncoderFrame = new RenderTexture(width, height, 0, RenderTextureFormat.ARGB32);
             recording.Readback = new Texture2D(width, height, TextureFormat.RGBA32, false, false);
             recording.Status.width = width;
             recording.Status.height = height;
+        }
+
+        private static AudioListener FindActiveAudioListener()
+        {
+#if UNITY_6000_0_OR_NEWER
+            var listeners = UnityEngine.Object.FindObjectsByType<AudioListener>(FindObjectsSortMode.None);
+#else
+            var listeners = UnityEngine.Object.FindObjectsOfType<AudioListener>();
+#endif
+            if (listeners == null) return null;
+            for (var i = 0; i < listeners.Length; i++)
+            {
+                if (listeners[i] != null && listeners[i].enabled && listeners[i].gameObject.activeInHierarchy)
+                    return listeners[i];
+            }
+            return null;
+        }
+
+        private static void DrainAudioSamples(Recording recording)
+        {
+            if (recording == null || recording.Encoder == null || recording.AudioTap == null || !recording.Status.hasAudio)
+                return;
+            var chunks = new List<float[]>();
+            var totalFloats = recording.AudioTap.DrainInto(chunks);
+            if (totalFloats <= 0) return;
+            var native = new NativeArray<float>(totalFloats, Allocator.Temp);
+            try
+            {
+                var offset = 0;
+                for (var i = 0; i < chunks.Count; i++)
+                {
+                    var chunk = chunks[i];
+                    NativeArray<float>.Copy(chunk, 0, native, offset, chunk.Length);
+                    offset += chunk.Length;
+                }
+                if (!recording.Encoder.AddSamples(native))
+                    throw new InvalidOperationException("Unity MediaEncoder rejected audio samples.");
+                recording.Status.audioSamplesEncoded += totalFloats / Math.Max(1, recording.Status.audioChannels);
+            }
+            finally
+            {
+                native.Dispose();
+            }
         }
 
         private static void FitOutputDimensions(int sourceWidth, int sourceHeight, int requestedMaxWidth, out int width, out int height)
@@ -366,6 +542,15 @@ namespace Pie.Editor
             recording.Status.wallDurationSeconds = (float)Math.Max(0, EditorApplication.timeSinceStartup - recording.StartedEditorTime);
             recording.Status.encodedDurationSeconds = recording.Status.framesEncoded / (float)Math.Max(1, recording.Status.frameRate);
             recording.Status.finishedUtc = DateTime.UtcNow.ToString("o");
+            if (!deleteOutput && recording.AudioTap != null)
+            {
+                recording.AudioTap.StopCapture();
+                try { DrainAudioSamples(recording); }
+                catch (Exception ex)
+                {
+                    PieDiagnostics.Warning("[PieGameViewMovie] Final audio sample flush failed: " + ex.Message);
+                }
+            }
             var disposeError = DisposeResources(recording);
             if (disposeError != null)
             {
@@ -383,6 +568,11 @@ namespace Pie.Editor
             }
             if (_active == recording) _active = null;
             Retain(recording.Status);
+            if (!deleteOutput && !string.IsNullOrEmpty(recording.Status.outputPath))
+            {
+                var captureDir = Path.GetDirectoryName(recording.Status.outputPath);
+                if (!string.IsNullOrEmpty(captureDir)) PruneOldCaptures(captureDir, recording.Status.outputPath);
+            }
         }
 
         private static Exception DisposeResources(Recording recording)
@@ -390,7 +580,17 @@ namespace Pie.Editor
             if (recording == null || recording.Disposed) return null;
             recording.Disposed = true;
             Exception failure = null;
-            try { if (recording.Pump != null) UnityEngine.Object.DestroyImmediate(recording.Pump.gameObject); } catch (Exception ex) { failure = ex; }
+            try
+            {
+                if (recording.AudioTap != null)
+                {
+                    recording.AudioTap.StopCapture();
+                    UnityEngine.Object.DestroyImmediate(recording.AudioTap);
+                }
+            }
+            catch (Exception ex) { failure = ex; }
+            recording.AudioTap = null;
+            try { if (recording.Pump != null) UnityEngine.Object.DestroyImmediate(recording.Pump.gameObject); } catch (Exception ex) { failure = failure ?? ex; }
             recording.Pump = null;
             try { if (recording.Encoder != null) recording.Encoder.Dispose(); } catch (Exception ex) { failure = failure ?? ex; }
             recording.Encoder = null;
@@ -442,6 +642,50 @@ namespace Pie.Editor
         {
             try { if (!string.IsNullOrWhiteSpace(path) && File.Exists(path)) File.Delete(path); }
             catch (Exception ex) { PieDiagnostics.Warning("[PieGameViewMovie] Failed to delete partial output: " + ex.Message); }
+        }
+        private static bool IsOwnedCaptureFileName(string fileName)
+        {
+            if (string.IsNullOrEmpty(fileName) || !fileName.StartsWith("game-view-", StringComparison.OrdinalIgnoreCase) || !fileName.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase))
+                return false;
+            // Start() generates exact Guid("N") names: "game-view-" (10) + 32 hex + ".mp4" (4) = 46 chars.
+            if (fileName.Length != 46) return false;
+            for (var i = 10; i < 42; i++)
+            {
+                var c = fileName[i];
+                var isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!isHex) return false;
+            }
+            return true;
+        }
+        private static void PruneOldCaptures(string directory, string keepPath)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory)) return;
+                var hasKeep = !string.IsNullOrWhiteSpace(keepPath);
+                var normalizedKeep = hasKeep ? NormalizePath(Path.GetFullPath(keepPath)) : "";
+                var keepExists = hasKeep && File.Exists(keepPath);
+                var files = new List<FileInfo>();
+                foreach (var candidate in Directory.GetFiles(directory, "game-view-*.mp4", SearchOption.TopDirectoryOnly))
+                {
+                    if (!IsOwnedCaptureFileName(Path.GetFileName(candidate))) continue;
+                    var normalizedCandidate = NormalizePath(Path.GetFullPath(candidate));
+                    if (hasKeep && string.Equals(normalizedCandidate, normalizedKeep, StringComparison.OrdinalIgnoreCase)) continue;
+                    files.Add(new FileInfo(candidate));
+                }
+                var maxOtherFiles = keepExists ? MaxRetainedCaptureFiles - 1 : MaxRetainedCaptureFiles;
+                if (files.Count <= maxOtherFiles) return;
+                files.Sort((a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc));
+                for (var i = maxOtherFiles; i < files.Count; i++)
+                {
+                    try { files[i].Delete(); }
+                    catch (Exception ex) { PieDiagnostics.Warning("[PieGameViewMovie] Failed to prune old capture: " + ex.Message); }
+                }
+            }
+            catch (Exception ex)
+            {
+                PieDiagnostics.Warning("[PieGameViewMovie] Failed to scan capture directory for pruning: " + ex.Message);
+            }
         }
         private static string NormalizePath(string path) { return (path ?? "").Replace("\\", "/"); }
         private static MovieStatus Clone(MovieStatus status) { return JsonUtility.FromJson<MovieStatus>(JsonUtility.ToJson(status)); }

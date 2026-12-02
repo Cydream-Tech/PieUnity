@@ -124,7 +124,7 @@ namespace Pie
                 null,
                 new[]
                 {
-                    new PieUnityParameterDescriptor { name = "filter", type = "string", required = true },
+                    new PieUnityParameterDescriptor { name = "filter", type = "string", required = false },
                     new PieUnityParameterDescriptor { name = "folders", type = "string[]", required = false },
                     new PieUnityParameterDescriptor { name = "limit", type = "integer", required = false },
                 },

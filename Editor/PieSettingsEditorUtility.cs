@@ -110,7 +110,7 @@ namespace Pie.Editor
                     PieUnityCapabilitiesBootstrap.InitializeEditor();
                     PieGameViewMovie.RegisterCapability();
                     PieChatWindow.EnsureDevRpcReady();
-                    PieChatWindow.DevRpcReconnect();
+                    PieChatWindow.DevRpcReconnectIfOpen();
                 }
                 _wasPlaying = playing;
                 PieUnityCapabilitiesBootstrap.HeartbeatEditor();

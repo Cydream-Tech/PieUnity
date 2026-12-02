@@ -185,7 +185,7 @@ namespace Pie.Unity.Capabilities
                 null,
                 new[]
                 {
-                    new PieUnityParameterDescriptor { name = "paths", type = "object", required = false },
+                    new PieUnityParameterDescriptor { name = "paths", type = "array", required = false },
                 },
                 PieUnityRecompileRuntime.RecompileJson,
                 capabilityKind: "host",

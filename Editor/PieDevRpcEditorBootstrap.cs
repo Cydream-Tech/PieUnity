@@ -28,6 +28,8 @@ namespace Pie.Editor
             EditorApplication.delayCall += PieDevRpcDispatcher.InitializeMainThread;
             AssemblyReloadEvents.beforeAssemblyReload -= HandleBeforeAssemblyReload;
             AssemblyReloadEvents.beforeAssemblyReload += HandleBeforeAssemblyReload;
+            EditorApplication.playModeStateChanged -= HandlePlayModeStateChanged;
+            EditorApplication.playModeStateChanged += HandlePlayModeStateChanged;
             PieDevRpcServer.Start();
             PieHostBridge.Register("pie.dev_rpc", PieDevRpc.InvokeHostCall);
             PieHostBridge.Register("pie.host_bridge", PieHostBridge.InvokeHostBridge);
@@ -47,6 +49,14 @@ namespace Pie.Editor
             PieDevRpcServer.BeginDomainReloadShutdown();
         }
 
+        private static void HandlePlayModeStateChanged(PlayModeStateChange state)
+        {
+            if (state == PlayModeStateChange.EnteredPlayMode || state == PlayModeStateChange.EnteredEditMode)
+            {
+                PieBridge.Instance?.NotifyPlayModeChanged();
+            }
+        }
+
         private static void Tick()
         {
             PieDevRpcDispatcher.Tick();
@@ -56,7 +66,7 @@ namespace Pie.Editor
                 PieUnityCapabilitiesBootstrap.InitializeEditor();
                 PieGameViewMovie.RegisterCapability();
                 PieChatWindow.EnsureDevRpcReady();
-                PieChatWindow.DevRpcReconnect();
+                PieChatWindow.DevRpcReconnectIfOpen();
             }
             _wasPlaying = playing;
             PieUnityCapabilitiesBootstrap.HeartbeatEditor();
