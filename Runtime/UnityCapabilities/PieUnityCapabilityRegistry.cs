@@ -151,6 +151,45 @@ namespace Pie
                 canTriggerDomainReload);
         }
 
+        public static void RegisterProjectTool(
+            string name,
+            string ns,
+            string owner,
+            string description,
+            bool readOnly,
+            PieUnityParameterDescriptor[] parameters,
+            Func<string, string> handler,
+            string writeScope = "project",
+            string returns = "",
+            string recommendedWorkflow = "",
+            string[] examples = null,
+            string[] errorCodes = null,
+            bool destructive = false,
+            bool canTriggerDomainReload = false)
+        {
+            RegisterTool(
+                name,
+                ns,
+                description,
+                "editor",
+                readOnly,
+                false,
+                null,
+                parameters,
+                handler,
+                capabilityKind: "project",
+                convenience: false,
+                requiresMainThread: true,
+                owner: owner,
+                writeScope: writeScope,
+                returns: returns,
+                recommendedWorkflow: recommendedWorkflow,
+                examples: examples,
+                errorCodes: errorCodes,
+                destructive: destructive,
+                canTriggerDomainReload: canTriggerDomainReload);
+        }
+
         public static bool TryReplaceRuntimeHost(
             string hostNamespace,
             string hostDisplayName,
@@ -253,6 +292,30 @@ namespace Pie
                     RemoveRuntimeHostLocked(namespaces[i]);
                 RuntimeHosts.Clear();
                 RuntimeHostDiagnostics.Clear();
+            }
+        }
+
+        /// <summary>
+        /// Entries registered by the bootstrap's RegisterRuntimeCapabilities
+        /// close over the PieRunner instance; leaving them in the static
+        /// registry after the runner is destroyed would serve stale handlers
+        /// through the manifest. Only runner-exclusive names are removed:
+        /// chat_send / chat_get_state / chat_get_messages also have
+        /// editor-window registrations under the same names (last
+        /// registration wins) and must survive runtime shutdown — that dual
+        /// registration is a pre-existing design to revisit.
+        /// </summary>
+        public static void UnregisterRuntimeRunnerCapabilities()
+        {
+            lock (SyncRoot)
+            {
+                RpcMethods.Remove("runner.get_state");
+                RpcMethods.Remove("runner.get_policy");
+                // skills_reload / skills_install moved to tool kind for
+                // editor/player call-syntax parity.
+                ToolMethods.Remove("skills_reload");
+                ToolMethods.Remove("skills_install");
+                ToolMethods.Remove("chat_abort");
             }
         }
 

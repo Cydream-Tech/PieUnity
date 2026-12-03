@@ -850,6 +850,16 @@ namespace Pie
             if (string.IsNullOrWhiteSpace(requested))
                 throw new InvalidOperationException("componentType is required.");
 
+            // Accept assembly-qualified forms ("Pie.PieRunner, Pie.Runtime")
+            // by matching on the type-name part; models routinely emit the
+            // qualified spelling even though only FullName/ShortName are
+            // compared below.
+            var typeNameOnly = requested;
+            var asmIndex = requested.IndexOf(',');
+            if (asmIndex > 0) typeNameOnly = requested.Substring(0, asmIndex).Trim();
+            if (string.IsNullOrWhiteSpace(typeNameOnly))
+                throw new InvalidOperationException("Component type not found: " + requested);
+
             var matches = new List<Type>();
             var assemblies = AppDomain.CurrentDomain.GetAssemblies();
             for (var i = 0; i < assemblies.Length; i++)
@@ -869,8 +879,8 @@ namespace Pie
                     var type = types[j];
                     if (type == null || !typeof(Component).IsAssignableFrom(type) || type.IsAbstract)
                         continue;
-                    if (string.Equals(type.FullName, requested, StringComparison.Ordinal)
-                        || string.Equals(type.Name, requested, StringComparison.Ordinal))
+                    if (string.Equals(type.FullName, typeNameOnly, StringComparison.Ordinal)
+                        || string.Equals(type.Name, typeNameOnly, StringComparison.Ordinal))
                     {
                         matches.Add(type);
                     }
@@ -887,7 +897,7 @@ namespace Pie
 #if UNITY_EDITOR
         private static void MarkSceneObjectChanged(GameObject gameObject)
         {
-            if (gameObject == null)
+            if (gameObject == null || UnityEditor.EditorApplication.isPlaying)
                 return;
             UnityEditor.EditorUtility.SetDirty(gameObject);
             UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(gameObject.scene);

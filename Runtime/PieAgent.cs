@@ -81,6 +81,8 @@ namespace Pie
         public string BaseUrl = "";
         public string ApiProtocol = "";
         public string ApiKey = "";
+        public string ModelClass = "";
+        public bool FallbackOnQuotaExhausted = false;
         public string ThinkingLevel = "off";
         public string SteeringMode = "all";
         public string FollowUpMode = "one-at-a-time";
@@ -775,6 +777,10 @@ namespace Pie
                     break;
                 case "turn_end":
                     IsStreaming = false;
+                    if (!string.IsNullOrEmpty(ev.provider))
+                        Provider = ev.provider;
+                    if (!string.IsNullOrEmpty(ev.modelId))
+                        ModelId = ev.modelId;
                     if (!string.IsNullOrEmpty(ev.assistantText))
                         LastAssistantText = ev.assistantText;
                     if (string.Equals(ev.outcome, "error", StringComparison.Ordinal))
@@ -910,6 +916,8 @@ namespace Pie
             if (!string.IsNullOrWhiteSpace(opts.BaseUrl)) Field("baseUrl", Quote(opts.BaseUrl.Trim()));
             if (!string.IsNullOrWhiteSpace(opts.ApiProtocol)) Field("apiProtocol", Quote(opts.ApiProtocol.Trim()));
             if (!string.IsNullOrWhiteSpace(opts.ApiKey)) Field("apiKey", Quote(opts.ApiKey));
+            if (!string.IsNullOrWhiteSpace(opts.ModelClass)) Field("modelClass", Quote(opts.ModelClass.Trim()));
+            if (opts.FallbackOnQuotaExhausted) Field("fallbackOnQuotaExhausted", "true");
             if (!string.IsNullOrWhiteSpace(opts.ThinkingLevel)) Field("thinkingLevel", Quote(opts.ThinkingLevel.Trim()));
             if (!string.IsNullOrWhiteSpace(opts.SteeringMode)) Field("steeringMode", Quote(opts.SteeringMode.Trim()));
             if (!string.IsNullOrWhiteSpace(opts.FollowUpMode)) Field("followUpMode", Quote(opts.FollowUpMode.Trim()));
@@ -1048,6 +1056,8 @@ namespace Pie
             public PieAgentUsage usage;
             public int durationMs;
             public int retriesAttempted;
+            public string provider;
+            public string modelId;
         }
 
         [Serializable]

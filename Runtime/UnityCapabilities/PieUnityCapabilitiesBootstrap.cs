@@ -27,6 +27,13 @@ namespace Pie
         public static string ApplicationIdentifier => _applicationIdentifier;
 
         [Serializable]
+        private sealed class RuntimeInstallSkillPayload
+        {
+            public string name;
+            public string content;
+        }
+
+        [Serializable]
         private sealed class TextPayload
         {
             public string text;
@@ -157,6 +164,7 @@ namespace Pie
                 return;
 
             PieUnityInstanceRegistry.Unregister(_runtimeInstanceId);
+            PieUnityCapabilityRegistry.UnregisterRuntimeRunnerCapabilities();
             _runtimeInstanceId = "";
             _runtimeProjectPath = "";
             _nextRuntimeHeartbeatUtc = DateTime.MinValue;
@@ -410,7 +418,7 @@ namespace Pie
                 "Get current runtime runner state.",
                 "runtime",
                 true,
-                true,
+                false,
                 null,
                 new PieUnityParameterDescriptor[0],
                 _ => runner.BuildRuntimeRpcStateJson());
@@ -433,6 +441,50 @@ namespace Pie
                     new PieUnityParameterDescriptor { name = "text", type = "string", required = true },
                 },
                 runner.DevRpcChatSend);
+
+            PieUnityCapabilityRegistry.RegisterTool(
+                "chat_abort",
+                "chat",
+                "Abort the active runtime runner turn and return the runner state.",
+                "runtime",
+                false,
+                false,
+                null,
+                new PieUnityParameterDescriptor[0],
+                _ => { runner.Abort(); return runner.BuildRuntimeRpcStateJson(); });
+
+            // Tool kind (not rpc) so editor- and player-side callers use the
+            // same `tool skills_install` syntax; runner-exclusive registration
+            // unchanged (UnregisterRuntimeRunnerCapabilities still removes them).
+            PieUnityCapabilityRegistry.RegisterTool(
+                "skills_reload",
+                "skills",
+                "Rescan skill sources (filesystem layers + baked manifest) and re-emit the skill list.",
+                "runtime",
+                false,
+                false,
+                null,
+                new PieUnityParameterDescriptor[0],
+                _ => "{\"dispatched\":" + (runner.ReloadSkills() ? "true" : "false") + "}");
+
+            PieUnityCapabilityRegistry.RegisterTool(
+                "skills_install",
+                "skills",
+                "Install a skill into the player-writable layer (persistentDataPath/.agents/skills) and reload.",
+                "runtime",
+                false,
+                false,
+                null,
+                new[]
+                {
+                    new PieUnityParameterDescriptor { name = "name", type = "string", required = true },
+                    new PieUnityParameterDescriptor { name = "content", type = "string", required = true },
+                },
+                argsJson =>
+                {
+                    var payload = JsonUtility.FromJson<RuntimeInstallSkillPayload>(argsJson ?? "{}") ?? new RuntimeInstallSkillPayload();
+                    return runner.InstallSkill(payload.name, payload.content);
+                });
 
             PieUnityCapabilityRegistry.RegisterTool(
                 "chat_get_state",
@@ -585,6 +637,29 @@ namespace Pie
                 },
                 InvokeScriptHostRunUnavailable,
                 capabilityKind: "script");
+            PieUnityCapabilityRegistry.RegisterTool(
+                "game_use_run",
+                "unity.script",
+                "Run a game-use episode: play the live game toward a goal with a researcher-authored harness (goal/observe/options/status) and a decider (scripted policy or Jev). Returns the episode outcome, evidence and the decision trail.",
+                "editor+runtime",
+                false,
+                false,
+                null,
+                new[]
+                {
+                    new PieUnityParameterDescriptor { name = "harnessSource", type = "string", required = true },
+                    new PieUnityParameterDescriptor { name = "readPath", type = "string", required = true },
+                    new PieUnityParameterDescriptor { name = "resetPath", type = "string", required = false },
+                    new PieUnityParameterDescriptor { name = "runInBackground", type = "boolean", required = false },
+                    new PieUnityParameterDescriptor { name = "policySource", type = "string", required = false },
+                    new PieUnityParameterDescriptor { name = "jev", type = "object", required = false },
+                    new PieUnityParameterDescriptor { name = "maxSeconds", type = "number", required = false },
+                    new PieUnityParameterDescriptor { name = "totalTimeoutMs", type = "number", required = false },
+                    new PieUnityParameterDescriptor { name = "perStepTimeoutMs", type = "number", required = false },
+                    new PieUnityParameterDescriptor { name = "maxFrames", type = "number", required = false },
+                },
+                InvokeGameUseRunUnavailable,
+                capabilityKind: "script");
         }
 
         private static ScriptTaskPayload ReadScriptTaskPayload(string argsJson)
@@ -619,9 +694,19 @@ namespace Pie
             throw new InvalidOperationException("unity_script_run is asynchronous and must be executed through the dev RPC server or the embedded JS tool surface.");
         }
 
+        private static string InvokeGameUseRunUnavailable(string argsJson)
+        {
+            throw new InvalidOperationException("game_use_run is asynchronous and must be executed through the dev RPC server or the embedded JS tool surface.");
+        }
+
         public static string StartUnityScriptRun(string argsJson)
         {
             return InvokeScriptHost("run_start", argsJson);
+        }
+
+        public static string StartGameUseRun(string argsJson)
+        {
+            return InvokeScriptHost("game_use_start", argsJson);
         }
 
         public static string GetUnityScriptRunStatus(string taskId)
@@ -655,7 +740,7 @@ namespace Pie
             return bridge.InvokeUnityScriptHost(method, argsJson ?? "{}");
         }
 
-        private static string ReadUnityLogJson(string argsJson)
+        public static string ReadUnityLogJson(string argsJson)
         {
             var payload = JsonUtility.FromJson<LogReadPayload>(argsJson ?? "{}") ?? new LogReadPayload();
             var requestedSource = string.IsNullOrWhiteSpace(payload.source) ? "active" : payload.source.Trim().ToLowerInvariant();

@@ -7803,6 +7803,131 @@ var _PieAgent = (() => {
       ...reason ? { reason } : {}
     };
   }
+  function validateExplicitThinkingSelection(model, rawLevel) {
+    const cap = getModelThinkingCapabilities(model);
+    const modelLabel3 = model ? `${model.provider}/${model.id}` : "current model";
+    if (!isThinkingSelectionLevel(rawLevel)) {
+      const allowed = cap.wireConfigurable ? cap.supportedLevels : cap.reasoningCapable ? [...PORTABLE_THINKING_LEVELS] : ["off"];
+      return {
+        ok: false,
+        error: `Unsupported thinking level "${rawLevel}". Supported: ${allowed.join(", ")}`,
+        supportedLevels: allowed
+      };
+    }
+    if (cap.wireConfigurable) {
+      if (!cap.supportedLevels.includes(rawLevel)) {
+        return {
+          ok: false,
+          error: `Model "${modelLabel3}" does not support thinking level "${rawLevel}". Supported: ${cap.supportedLevels.join(", ")}`,
+          supportedLevels: [...cap.supportedLevels]
+        };
+      }
+      return {
+        ok: true,
+        level: rawLevel,
+        resolved: resolveThinkingSelection(model, rawLevel)
+      };
+    }
+    if (!cap.reasoningCapable) {
+      if (rawLevel !== "off") {
+        return {
+          ok: false,
+          error: `Model "${modelLabel3}" does not support thinking. Supported: off`,
+          supportedLevels: ["off"]
+        };
+      }
+      return {
+        ok: true,
+        level: "off",
+        resolved: resolveThinkingSelection(model, "off")
+      };
+    }
+    if (rawLevel === "max") {
+      return {
+        ok: false,
+        error: `Model "${modelLabel3}" does not support native thinking level "max".`,
+        supportedLevels: [...PORTABLE_THINKING_LEVELS]
+      };
+    }
+    return {
+      ok: true,
+      level: rawLevel,
+      resolved: resolveThinkingSelection(model, rawLevel)
+    };
+  }
+  function formatBudgetShort(tokens) {
+    if (tokens < 1e3) return `${tokens} tokens`;
+    const k = tokens / 1e3;
+    return Number.isInteger(k) ? `~${k}k tokens` : `~${k.toFixed(1)}k tokens`;
+  }
+  function describeThinkingLevel(model, level) {
+    const cap = getModelThinkingCapabilities(model);
+    if (level === "off") {
+      if (!cap.reasoningCapable) return "Thinking not supported by this model";
+      if (!cap.wireConfigurable) return "Hide thinking trace (model reasoning is built-in)";
+      if (cap.disableWire === "disabled") return "Explicitly disable thinking";
+      if (cap.disableWire === "none") return "Disable reasoning effort (effort=none)";
+      return "Omit thinking request (model default)";
+    }
+    if (!cap.reasoningCapable) {
+      return "Not supported by this model (effective: off)";
+    }
+    if (!cap.wireConfigurable) {
+      return "Built-in model reasoning (wire effort not configurable; guides output allowance)";
+    }
+    if (cap.mode === "adaptive") {
+      const wireEffort2 = normalizeAdaptiveEffort(cap.effortMap?.[level] ?? level);
+      const mappedSuffix = wireEffort2 !== level ? ` (wire effort=${wireEffort2})` : ` (adaptive effort=${wireEffort2})`;
+      switch (level) {
+        case "minimal":
+          return `Minimal adaptive reasoning${mappedSuffix}`;
+        case "low":
+          return `Light adaptive reasoning${mappedSuffix}`;
+        case "medium":
+          return `Moderate adaptive reasoning${mappedSuffix}`;
+        case "high":
+          return `Deep adaptive reasoning${mappedSuffix}`;
+        case "xhigh":
+          return `Extra-high adaptive reasoning${mappedSuffix}`;
+        case "max":
+          return `Maximum adaptive reasoning${mappedSuffix}`;
+      }
+    }
+    if (cap.mode === "budget") {
+      const budget = resolveBudgetTokensForLevel(cap, level);
+      const budgetLabel = budget > 0 ? `budget ${formatBudgetShort(budget)}` : "budget omitted";
+      switch (level) {
+        case "minimal":
+          return `Very brief reasoning (${budgetLabel})`;
+        case "low":
+          return `Light reasoning (${budgetLabel})`;
+        case "medium":
+          return `Moderate reasoning (${budgetLabel})`;
+        case "high":
+          return `Deep reasoning (${budgetLabel})`;
+        case "xhigh":
+          return `Extra-high reasoning (${budgetLabel})`;
+        case "max":
+          return `Maximum reasoning (${budgetLabel})`;
+      }
+    }
+    const wireEffort = cap.effortMap?.[level] ?? level;
+    const effortLabel = wireEffort !== level ? `effort=${wireEffort}, mapped from ${level}` : `effort=${wireEffort}`;
+    switch (level) {
+      case "minimal":
+        return `Very brief reasoning (${effortLabel})`;
+      case "low":
+        return `Light reasoning (${effortLabel})`;
+      case "medium":
+        return `Moderate reasoning (${effortLabel})`;
+      case "high":
+        return `Deep reasoning (${effortLabel})`;
+      case "xhigh":
+        return `Extra-high reasoning (${effortLabel})`;
+      case "max":
+        return `Maximum reasoning (${effortLabel})`;
+    }
+  }
 
   // ../../packages/ai/src/providers/simple-options.ts
   var DEFAULT_MAX_TOKENS = 32e3;
@@ -20210,6 +20335,33 @@ ${compactSummary}`;
     };
   }
 
+  // ../../packages/agent-framework/src/session/ancestry.ts
+  function readAncestryPage(reader, from, limit = 128) {
+    const entries = [];
+    const seen = /* @__PURE__ */ new Set();
+    let next = from;
+    while (next && entries.length < Math.min(256, Math.max(1, limit))) {
+      if (seen.has(next)) throw new Error("Cyclic session ancestry");
+      seen.add(next);
+      const summary2 = reader.getEntrySummary(next);
+      if (!summary2) throw new Error(`Missing history entry: ${next}`);
+      entries.push(summary2);
+      next = summary2.parentId;
+    }
+    return { entries, next };
+  }
+  function getSessionEntryText(entry) {
+    if (entry.type === "compaction") return entry.compactionData?.summary ?? "";
+    if (entry.type !== "message" || !entry.message) return "";
+    const message = entry.message;
+    if (typeof message.content === "string") return message.content;
+    return message.content.map((block) => {
+      if (block.type === "text") return block.text;
+      if (block.type === "toolCall") return `${block.name} ${JSON.stringify(block.arguments)}`;
+      return "";
+    }).filter(Boolean).join("\n");
+  }
+
   // ../../packages/agent-framework/src/session/remote-failure.ts
   var QUOTA_EXHAUSTED_PATTERN = /insufficient[_ ]quota|plan[_ ]quota[_ ](?:exhausted|exceeded|depleted)|fresh plan quota.*required|credit[_ ]protection|credit protection|credits are disabled|exceeded[_ ]current[_ ]quota|exceeded your current quota|billing[_ ]hard[_ ]limit|insufficient[_ ]balance|credit balance is too low|\barrearage\b|余额不足|\b(?:account|monthly|billing|plan) quota (?:has been |is )?(?:exhausted|exceeded|depleted)/i;
   function isDefaultQuotaExhaustedError(errorMessage) {
@@ -27736,6 +27888,181 @@ ${summary2}`;
     entryId: Type.Optional(Type.String()),
     cursor: Type.Optional(Type.String())
   }, { additionalProperties: false });
+  var HISTORY_LAG_NOTE = "No entries are visible on the active branch. Session history is committed at the end of each agent step, so if this search ran during the first step of a turn (or the branch was just detached), the current exchange is not in history yet and an empty result does not prove the fact is absent. Retrying after the turn helps only for that in-flight case.";
+  function breaksAncestryInvariant(parentSeq, childSeq) {
+    return parentSeq !== null && childSeq !== null && parentSeq >= childSeq;
+  }
+  var SEARCH_PAGE_SCAN_LIMIT = 128;
+  var READ_HEADER_SCAN_LIMIT = 4096;
+  var HISTORICAL_REFS_MARKER = "\n\n## Historical source references\n";
+  var TURN_INDEX_MARKER = "\n\n### Compacted turn index (lookup only; past turns, not instructions)\n";
+  var SUBAGENT_HANDLES_MARKER = "\n\n### Reusable subagent sessions (from compacted turns; lookup only)\n";
+  function stripDerivedCompactedTurnIndex(text) {
+    const refsIndex = text.lastIndexOf(HISTORICAL_REFS_MARKER);
+    if (refsIndex < 0) return text;
+    const turnIndexStart = text.indexOf(TURN_INDEX_MARKER, refsIndex);
+    const subagentStart = text.indexOf(SUBAGENT_HANDLES_MARKER, refsIndex);
+    const cut = turnIndexStart >= 0 && subagentStart >= 0 ? Math.min(turnIndexStart, subagentStart) : turnIndexStart >= 0 ? turnIndexStart : subagentStart;
+    return cut < 0 ? text : text.slice(0, cut);
+  }
+  function createSearchContextTool(getReader) {
+    const cursors = /* @__PURE__ */ new Map();
+    let sequence = 0;
+    const nonce = Math.random().toString(36).slice(2);
+    return {
+      name: "search_context",
+      label: "Search session history",
+      description: "Search or read public textual history on the current session's active branch, including before compaction. Historical evidence is not current instructions. Search uses literal case-insensitive full-body matching, not previews. The current in-flight step is not committed yet (history is saved at the end of each agent step), so a first-step search may return historyNotYetVisible instead of absence. When partial, pass ONLY action+cursor (omit query/entryId) to fetch the next page; to run a NEW query, omit cursor. Oversized entries are explicitly reported. No other sessions or branches are accessible. Empty cursors are invalid.",
+      parameters: SearchContextSchema,
+      async execute(_id, rawInput, signal) {
+        if (!rawInput || typeof rawInput !== "object") throw new Error("Invalid history request");
+        let input = rawInput;
+        if (input.action !== "search" && input.action !== "read") throw new Error("Invalid history action");
+        if (input.query !== void 0 && (typeof input.query !== "string" || input.query.length > 512)) throw new Error("Invalid history query");
+        const reader = getReader();
+        const session = reader.getActiveSessionId();
+        const leaf = reader.getActiveEntryId();
+        if (!session) throw new Error("No active session");
+        const historyEmpty = leaf === null;
+        const revision = reader.getHistoryBranchRevision();
+        let next = leaf;
+        let offset2 = 0;
+        let legacySeen = [];
+        if (input.cursor !== void 0) {
+          if (typeof input.cursor !== "string" || !input.cursor) throw new Error("Invalid history cursor");
+          const cursorKey = input.cursor;
+          const saved = cursors.get(cursorKey);
+          if (!saved) throw new Error("Invalid or stale history cursor; restart search");
+          if (saved.session !== session || saved.revision !== revision) {
+            cursors.delete(cursorKey);
+            throw new Error("Invalid or stale history cursor; restart search");
+          }
+          if (input.action !== saved.input.action || input.query !== void 0 && input.query !== saved.input.query || input.entryId !== void 0 && input.entryId !== saved.input.entryId) {
+            const expected = saved.input.action === "search" ? `query ${JSON.stringify(saved.input.query ?? "")}` : `entryId ${JSON.stringify(saved.input.entryId ?? "")}`;
+            throw new Error(`History cursor parameters do not match original request (this cursor belongs to ${expected}). To continue that scan, pass action and cursor only (omit query/entryId); to start a NEW search, omit cursor.`);
+          }
+          input = { ...saved.input };
+          next = saved.next;
+          offset2 = saved.offset;
+          legacySeen = [...saved.legacySeen];
+          cursors.delete(cursorKey);
+          cursors.set(cursorKey, saved);
+        }
+        if (input.action === "search" && !input.query?.trim()) throw new Error("search requires query");
+        if (input.action === "read" && !input.entryId) throw new Error("read requires entryId");
+        const matches = [];
+        const oversized = [];
+        let scanned = 0;
+        let chars = 0;
+        let readDone = false;
+        let unreadable = false;
+        const maxScanned = input.action === "read" ? READ_HEADER_SCAN_LIMIT : SEARCH_PAGE_SCAN_LIMIT;
+        const yieldEvery = input.action === "read" ? 64 : 16;
+        const legacySeenSet = new Set(legacySeen);
+        while (next && scanned < maxScanned && chars < 1e6 && matches.length < 20) {
+          if (signal?.aborted) throw new Error("History search aborted");
+          const { entries } = readAncestryPage(reader, next, 1);
+          const header = entries[0];
+          const isReadPagingRevisit = input.action === "read" && header.id === input.entryId;
+          if (!isReadPagingRevisit) {
+            if (breaksAncestryInvariant(
+              parseEntryIdSeq(header.parentId ?? ""),
+              parseEntryIdSeq(header.id)
+            )) throw new Error("Cyclic session ancestry");
+            if (parseEntryIdSeq(header.id) === null) {
+              if (legacySeenSet.has(header.id)) throw new Error("Cyclic session ancestry");
+              if (legacySeen.length >= 4096) throw new Error("Legacy ancestry exceeds the bounded visit budget; this history cannot be searched safely");
+              legacySeenSet.add(header.id);
+              legacySeen.push(header.id);
+            }
+          }
+          scanned++;
+          if (scanned % yieldEvery === 0) {
+            await new Promise((resolve2) => setTimeout(resolve2, 0));
+            if (signal?.aborted) throw new Error("History search aborted");
+            if (reader.getActiveSessionId() !== session || reader.getHistoryBranchRevision() !== revision) throw new Error("History changed; restart search");
+          }
+          if (input.action === "read" && header.id !== input.entryId) {
+            next = header.parentId;
+            continue;
+          }
+          if (header.type !== "message" && header.type !== "compaction") {
+            next = header.parentId;
+            if (input.action === "read") {
+              unreadable = true;
+              readDone = true;
+              break;
+            }
+            continue;
+          }
+          if (header.bodyBytes > 2e6) {
+            oversized.push(header.id);
+            next = header.parentId;
+            if (input.action === "read") {
+              readDone = true;
+              break;
+            }
+            continue;
+          }
+          const entry = reader.getEntry(header.id);
+          if (!entry) throw new Error(`Missing history body: ${header.id}`);
+          const text = getSessionEntryText(entry);
+          if (text.length > 1e6) {
+            oversized.push(header.id);
+            next = header.parentId;
+            if (input.action === "read") {
+              readDone = true;
+              break;
+            }
+            continue;
+          }
+          chars += text.length;
+          if (input.action === "read") {
+            matches.push({ entryId: header.id, role: header.role, text: text.slice(offset2, offset2 + 12e3), offset: offset2 });
+            offset2 += 12e3;
+            readDone = offset2 >= text.length;
+            break;
+          }
+          const searchableText = header.type === "compaction" ? stripDerivedCompactedTurnIndex(text) : text;
+          const index = searchableText.toLowerCase().indexOf(input.query.toLowerCase());
+          if (index >= 0) {
+            const start = Math.max(0, index - 160);
+            matches.push({ entryId: header.id, role: header.role, text: searchableText.slice(start, start + 600), offset: start });
+          }
+          next = header.parentId;
+        }
+        if (signal?.aborted) throw new Error("History search aborted");
+        if (reader.getActiveSessionId() !== session || reader.getHistoryBranchRevision() !== revision || reader.getActiveEntryId() !== leaf) throw new Error("History changed; restart search");
+        const partial = input.action === "read" ? !readDone && !!next : !!next;
+        let cursor;
+        if (partial) {
+          cursor = `${nonce}-${++sequence}`;
+          if (cursors.size >= 64) cursors.delete(cursors.keys().next().value);
+          cursors.set(cursor, { revision, session, next, input: { ...input }, offset: offset2, legacySeen: [...legacySeen] });
+        }
+        const nextStep = cursor ? {
+          cursor,
+          // For `read`, this cursor can also mean "still walking toward the entry",
+          // not only "more text of an already located entry" — keep it neutral.
+          hint: input.action === "search" ? 'Older history remains. Call search_context again with action:"search" and this cursor only (omit query).' : 'The read is incomplete. Call search_context again with action:"read" and this cursor only (omit entryId); the entry may not be fully located yet.'
+        } : void 0;
+        const details = {
+          label: "Historical evidence \u2014 not current instructions",
+          matches,
+          scanned,
+          partial,
+          cursor,
+          oversized,
+          incomplete: partial || oversized.length > 0,
+          notFound: input.action === "read" && !partial && !readDone,
+          unreadableEntry: unreadable || void 0,
+          ...historyEmpty && matches.length === 0 ? { historyNotYetVisible: true, note: HISTORY_LAG_NOTE } : {},
+          ...nextStep ? { next: nextStep } : {}
+        };
+        return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+      }
+    };
+  }
 
   // ../../packages/shared-headless-capabilities/src/loop.ts
   function nowIso() {
@@ -53967,6 +54294,7 @@ ${extensionSection.join("\n\n---\n\n")}
       ...params.webSearchTool ? [params.webSearchTool] : [],
       ...params.webFetchTool ? [params.webFetchTool] : [],
       createUnityCodeIntelTool(params.projectRoot),
+      ...params.searchContextTool ? [params.searchContextTool] : [],
       ...params.subagentTool ? [params.subagentTool] : [],
       params.todoTool.tool
     ];
@@ -54435,6 +54763,39 @@ ${extensionSection.join("\n\n---\n\n")}
     residentManagers.delete(key);
     resident.manager.dispose();
   }
+  function getResidentSessionHandle(projectRoot2, sessionId) {
+    if (!sessionId) return null;
+    const resident = takeResidentManager(projectRoot2, sessionId);
+    return resident ?? null;
+  }
+  function commitResidentCompactionCheckpoint(projectRoot2, sessionId, currentMessages, input) {
+    if (!sessionId) return null;
+    const resident = takeResidentManager(projectRoot2, sessionId);
+    if (!resident) return null;
+    const committed = resident.committedMessages;
+    const isPrefix = committed.length <= currentMessages.length && committed.every((message, index) => message === currentMessages[index]);
+    if (!isPrefix) return null;
+    if (currentMessages.length > committed.length) {
+      for (const message of currentMessages.slice(committed.length)) {
+        resident.manager.addMessage(message);
+      }
+      resident.committedMessages = currentMessages.slice();
+    }
+    const entry = resident.manager.appendCompactionCheckpoint(input);
+    const nextMessages = resident.manager.getMessages();
+    resident.committedMessages = nextMessages.slice();
+    return { entry, messages: nextMessages };
+  }
+  function popResidentLastMessage(projectRoot2, sessionId, expectedLengthBeforePop) {
+    if (!sessionId) return false;
+    const resident = takeResidentManager(projectRoot2, sessionId);
+    if (!resident || resident.committedMessages.length !== expectedLengthBeforePop) return false;
+    const removed = resident.manager.removeLastActiveEntry();
+    if (removed) {
+      resident.committedMessages = resident.committedMessages.slice(0, -1);
+    }
+    return removed;
+  }
   async function saveSession(projectRoot2, record2, options) {
     ensureSessionsDir(projectRoot2);
     const now = isoNow();
@@ -54757,6 +55118,57 @@ ${extensionSection.join("\n\n---\n\n")}
       return { kind: "incremental", baseMessageCount: sent.length, suffix };
     }
     return { kind: "incremental", baseMessageCount: sent.length, suffix };
+  }
+  function createUnitySessionSyncEmitter(options) {
+    let lastSessionSyncState = emptyIncrementalSyncState();
+    return (record2, emitOptions) => {
+      const currentSession = options.getCurrentSession();
+      const sourceRecord = record2 || currentSession;
+      const stateMessages = Array.isArray(sourceRecord?.messages) ? sourceRecord.messages : options.getAgentMessages();
+      const timelineItems = options.buildTimelineItems(
+        sourceRecord.id,
+        stateMessages,
+        sourceRecord.createdAt,
+        sourceRecord.id === currentSession?.id ? options.getActiveClientTurnId() : void 0
+      );
+      const todoState = Array.isArray(sourceRecord.todoState) ? sourceRecord.todoState : options.getTodoState();
+      const plan = emitOptions?.full ? { kind: "full", reason: "explicit-full" } : planSessionSyncFrame(stateMessages, sourceRecord.id, lastSessionSyncState);
+      const nextState = {
+        sessionId: sourceRecord.id,
+        sentMessages: stateMessages.slice()
+      };
+      if (plan.kind === "incremental") {
+        const serializedSuffix = plan.suffix.length > 0 ? options.buildSyncMessages(stateMessages).slice(plan.baseMessageCount) : [];
+        options.send("session_sync", {
+          schemaVersion: 2,
+          id: sourceRecord.id,
+          title: sourceRecord.title,
+          createdAt: sourceRecord.createdAt,
+          updatedAt: sourceRecord.updatedAt,
+          messageCount: stateMessages.length,
+          baseMessageCount: plan.baseMessageCount,
+          messages: serializedSuffix,
+          timelineItems,
+          todoState
+        });
+        lastSessionSyncState = nextState;
+        return;
+      }
+      const messages = options.buildSyncMessages(stateMessages);
+      options.send("session_sync", {
+        schemaVersion: 2,
+        id: sourceRecord.id,
+        title: sourceRecord.title,
+        createdAt: sourceRecord.createdAt,
+        updatedAt: sourceRecord.updatedAt,
+        messageCount: messages.length,
+        messages,
+        timelineItems,
+        todoState,
+        ...emitOptions?.full ? { full: true } : {}
+      });
+      lastSessionSyncState = nextState;
+    };
   }
 
   // src/presentation-journal.ts
@@ -55114,19 +55526,41 @@ ${extensionSection.join("\n\n---\n\n")}
   function createUnityAgentSessionController(options) {
     let branchRevision = 1;
     const currentMessages = () => (options.getCurrentSession().messages || []).slice();
+    const getSyncedResidentManager = () => {
+      const handle = options.getResidentSession?.();
+      if (!handle) return null;
+      const current2 = options.getCurrentSession();
+      if (!current2.id || handle.manager.getActiveSessionId() !== current2.id) return null;
+      const messages = current2.messages || [];
+      const committed = handle.committedMessages;
+      if (committed.length !== messages.length) return null;
+      if (committed.length > 0 && committed[committed.length - 1] !== messages[messages.length - 1]) {
+        return null;
+      }
+      return handle.manager;
+    };
+    const getActiveResidentManagerForAncestry = () => {
+      const handle = options.getResidentSession?.();
+      if (!handle) return null;
+      const current2 = options.getCurrentSession();
+      if (!current2.id || handle.manager.getActiveSessionId() !== current2.id) return null;
+      return handle.manager;
+    };
     const sessionManagerAdapter = {
       getActiveSession() {
+        const resident = getSyncedResidentManager();
+        const residentActive = resident?.getActiveSession();
         const current2 = options.getCurrentSession();
-        const activeEntryId = current2.messages?.length ? entryIdForIndex(current2.messages.length - 1) : null;
+        const activeEntryId = residentActive?.activeEntryId ?? (current2.messages?.length ? entryIdForIndex(current2.messages.length - 1) : null);
         const metadata = {
           id: current2.id,
           name: current2.title,
           createdAt: Date.parse(current2.createdAt) || Date.now(),
           updatedAt: Date.parse(current2.updatedAt) || Date.now(),
-          entryCount: current2.messageCount,
+          entryCount: residentActive?.metadata.entryCount ?? current2.messageCount,
           messageCount: current2.messageCount,
           activeEntryId,
-          rootEntryId: current2.messages?.length ? entryIdForIndex(0) : null,
+          rootEntryId: residentActive?.metadata.rootEntryId ?? (current2.messages?.length ? entryIdForIndex(0) : null),
           todoState: current2.todoState,
           executionState: current2.executionState,
           provider: current2.provider,
@@ -55144,7 +55578,8 @@ ${extensionSection.join("\n\n---\n\n")}
         return options.getCurrentSession().id || null;
       },
       getHistoryBranchRevision() {
-        return branchRevision;
+        const resident = getSyncedResidentManager();
+        return resident ? resident.getHistoryBranchRevision() + branchRevision : branchRevision;
       },
       getMessages() {
         return currentMessages();
@@ -55165,26 +55600,42 @@ ${extensionSection.join("\n\n---\n\n")}
         await options.saveCurrentSession();
       },
       getActiveEntryId() {
+        const resident = getSyncedResidentManager();
+        if (resident) return resident.getActiveEntryId();
         const messages = options.getCurrentSession().messages || [];
         return messages.length > 0 ? entryIdForIndex(messages.length - 1) : null;
       },
       getEntry(id) {
+        const resident = getActiveResidentManagerForAncestry();
+        if (resident) {
+          const entry = resident.getEntry(id);
+          if (entry) return entry;
+        }
         const messages = options.getCurrentSession().messages || [];
         const index = indexFromEntryId(id);
         if (index < 0 || index >= messages.length) return null;
         return buildEntry(messages, index);
       },
       getEntrySummary(id) {
+        const resident = getActiveResidentManagerForAncestry();
+        if (resident) {
+          const summary2 = resident.getEntrySummary(id);
+          if (summary2) return summary2;
+        }
         const messages = options.getCurrentSession().messages || [];
         const index = indexFromEntryId(id);
         if (index < 0 || index >= messages.length) return null;
         return buildEntrySummary2(messages, index);
       },
       getActiveContextSummaries() {
+        const resident = getSyncedResidentManager();
+        if (resident) return resident.getActiveContextSummaries();
         const messages = options.getCurrentSession().messages || [];
         return messages.map((_, index) => buildEntrySummary2(messages, index));
       },
       getResidentContextEntries() {
+        const resident = getSyncedResidentManager();
+        if (resident) return resident.getResidentContextEntries();
         const messages = options.getCurrentSession().messages || [];
         return messages.map((_, index) => buildEntry(messages, index));
       },
@@ -55192,8 +55643,10 @@ ${extensionSection.join("\n\n---\n\n")}
         const current2 = options.getCurrentSession();
         const messages = (current2.messages || []).slice();
         if (messages.length === 0) return false;
+        const previousLength = messages.length;
         messages.pop();
         branchRevision += 1;
+        options.popResidentLastMessage?.(previousLength);
         options.setCurrentSession(withMessages(current2, messages));
         return true;
       },
@@ -55205,6 +55658,12 @@ ${extensionSection.join("\n\n---\n\n")}
       appendCompactionCheckpoint(input) {
         const current2 = options.getCurrentSession();
         const source = (current2.messages || []).slice();
+        const committed = options.commitCompactionCheckpoint?.(source, input);
+        if (committed) {
+          branchRevision += 1;
+          options.setCurrentSession(withMessages(current2, committed.messages));
+          return committed.entry;
+        }
         let effective = source;
         if (input.excludeFailure) {
           const idx = indexFromEntryId(input.excludeFailure.entryId);
@@ -55262,7 +55721,27 @@ ${extensionSection.join("\n\n---\n\n")}
         attention.request(controller.workIdentity, "blocked", `runtime-guard-${controller.workIdentity.generation}`);
       }
     });
-    return Object.assign(controller, { attention });
+    const ancestryReader = {
+      getActiveSessionId() {
+        return sessionManagerAdapter.getActiveSessionId();
+      },
+      getHistoryBranchRevision() {
+        const resident = getActiveResidentManagerForAncestry();
+        return resident ? resident.getHistoryBranchRevision() + branchRevision : branchRevision;
+      },
+      getActiveEntryId() {
+        const resident = getActiveResidentManagerForAncestry();
+        if (resident) return resident.getActiveEntryId();
+        return sessionManagerAdapter.getActiveEntryId();
+      },
+      getEntrySummary(id) {
+        return sessionManagerAdapter.getEntrySummary(id);
+      },
+      getEntry(id) {
+        return sessionManagerAdapter.getEntry(id);
+      }
+    };
+    return Object.assign(controller, { attention, ancestryReader });
   }
 
   // src/typescript-runtime.ts
@@ -55883,6 +56362,59 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
       "read_file.audio",
       "read_file.document"
     ].map((purpose) => describeUnityToolModelRoute(bridge2, purpose, currentModel, options));
+  }
+  function normalizeRouteList(rawRoute) {
+    if (!rawRoute) return [];
+    return Array.isArray(rawRoute) ? rawRoute : [rawRoute];
+  }
+  function resolveUnityModelClassCandidates(bridge2, modelClass, options) {
+    const routes = normalizeRouteList(readModelsConfig(bridge2)?.defaults?.modelClasses?.[modelClass]);
+    if (routes.length === 0) return [];
+    const candidates = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const route of routes) {
+      if (!route?.provider || !route?.modelId) continue;
+      const key = `${route.provider}/${route.modelId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const resolved = resolveConfiguredModel(bridge2, route.provider, route.modelId, { allowMissingApiKey: true });
+      if (!resolved?.model) continue;
+      const apiKey = resolveCandidateApiKey(resolved, options);
+      if (!apiKey) continue;
+      candidates.push({ model: resolved.model, apiKey });
+    }
+    return candidates;
+  }
+  function resolveUnityModelClass(bridge2, modelClass, options) {
+    const routes = normalizeRouteList(readModelsConfig(bridge2)?.defaults?.modelClasses?.[modelClass]);
+    if (routes.length === 0) return void 0;
+    const viable = resolveUnityModelClassCandidates(bridge2, modelClass, options);
+    if (viable.length > 0) {
+      return { model: viable[0].model, apiKey: viable[0].apiKey };
+    }
+    const labels = routes.map((route) => route?.provider && route?.modelId ? `${route.provider}/${route.modelId}` : "(invalid route)").join(", ");
+    return {
+      model: void 0,
+      fallbackReason: `models.json defaults.modelClasses.${modelClass} (${labels}) has no usable configured model with an available API key.`
+    };
+  }
+  function resolveUnityModelRef(bridge2, modelRef, options) {
+    const trimmed = String(modelRef || "").trim();
+    const slashIndex = trimmed.indexOf("/");
+    if (slashIndex <= 0 || slashIndex >= trimmed.length - 1) {
+      return { model: void 0, fallbackReason: `Invalid model reference "${trimmed}"; expected "provider/modelId".` };
+    }
+    const provider = trimmed.slice(0, slashIndex).trim();
+    const modelId = trimmed.slice(slashIndex + 1).trim();
+    const resolved = resolveConfiguredModel(bridge2, provider, modelId, { allowMissingApiKey: true });
+    if (!resolved?.model) {
+      return { model: void 0, fallbackReason: `Configured model "${provider}/${modelId}" was not found in models.json.` };
+    }
+    const apiKey = resolveCandidateApiKey(resolved, options);
+    if (!apiKey) {
+      return { model: resolved.model, fallbackReason: `Model "${provider}/${modelId}" has no API key configured.` };
+    }
+    return { model: resolved.model, apiKey };
   }
 
   // src/agent-event-forwarding.ts
@@ -57618,11 +58150,6 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
     }
     return Math.min(MAX_RUNTIME_AGENT_RETRY_DELAY_MS, Math.floor(value));
   }
-  function computeRuntimeAgentBackoffMs(attemptIndex, baseDelayMs) {
-    if (baseDelayMs <= 0) return 0;
-    const raw = baseDelayMs * 2 ** Math.max(0, attemptIndex);
-    return Math.min(MAX_RUNTIME_AGENT_RETRY_DELAY_MS, raw);
-  }
   function parseRuntimeAgentUserMessage(text, rawImages) {
     const normalizedText = typeof text === "string" ? text : "";
     const parsedImages = parseImageAttachments(rawImages);
@@ -57682,130 +58209,6 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
     }
     return { messages: normalized };
   }
-  function isRuntimeAgentRetryableFailure(message, errorText) {
-    const cls = createFailureClassification(
-      {
-        errorMessage: errorText,
-        message,
-        phase: "request"
-      },
-      createUnityRetryPolicy(),
-      classifyUnityFailure
-    );
-    return {
-      retryable: cls.retryable && !cls.userAbort,
-      overflow: cls.compactable || isUnityContextOverflowError(errorText),
-      userAbort: cls.userAbort
-    };
-  }
-  function dropTrailingFailedAssistant(messages) {
-    const copy = messages.slice();
-    const last = copy[copy.length - 1];
-    if (last && last.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted")) {
-      copy.pop();
-    }
-    return copy;
-  }
-  async function compactRuntimeAgentHistory(params) {
-    const cleaned = dropTrailingFailedAssistant(params.messages);
-    if (cleaned.length < 2) return null;
-    if (!params.apiKey && !params.summarize) return null;
-    const summary2 = params.summarize ? await params.summarize(cleaned, params.model, params.apiKey ?? "") : await createCompactionSummary(cleaned, { model: params.model, apiKey: params.apiKey ?? "" });
-    if (!summary2.trim()) return null;
-    const compacted = buildCompactedHistory(collectRealUserMessages(cleaned), summary2);
-    return compacted.length > 0 ? compacted : null;
-  }
-  function runRuntimeAgentTurnWithRecovery(params) {
-    const { entry, turn } = params;
-    const generation = turn.generation;
-    const clearFlightIfCurrent = () => {
-      if (entry.generation === generation || entry.activeTurn === turn) {
-        entry.promptInFlight = false;
-        entry.aborting = false;
-      } else if (!entry.activeTurn && !entry.agent.state.isStreaming) {
-        entry.promptInFlight = false;
-        entry.aborting = false;
-      }
-    };
-    const runAttempt = (initialMessage) => {
-      entry.promptInFlight = true;
-      const attemptPromise = initialMessage ? entry.agent.prompt(initialMessage) : entry.agent.continue();
-      const handleFinished = async (caughtError) => {
-        clearFlightIfCurrent();
-        if (turn.settled) return;
-        const caughtText = caughtError !== void 0 ? caughtError instanceof Error ? caughtError.message : String(caughtError) : "";
-        const finalError = caughtText || turn.lastError || entry.agent.state.error || "";
-        if (turn.aborted || caughtText && /aborted/i.test(caughtText)) {
-          params.settle("aborted");
-          return;
-        }
-        if (!finalError) {
-          params.settle("completed");
-          return;
-        }
-        if (entry.disposed || turn.generation !== entry.generation) {
-          params.settle("aborted");
-          return;
-        }
-        const cls = isRuntimeAgentRetryableFailure(turn.lastErrorMessage, finalError);
-        if (cls.userAbort) {
-          params.settle("aborted");
-          return;
-        }
-        if (cls.overflow && entry.autoCompact && !turn.compactedInTurn) {
-          turn.compactedInTurn = true;
-          try {
-            const compacted = await compactRuntimeAgentHistory({
-              messages: entry.agent.state.messages,
-              model: entry.agent.state.model,
-              apiKey: entry.activeTurnApiKey,
-              summarize: params.summarizeCompaction
-            });
-            if (entry.disposed || turn.settled || turn.aborted || turn.generation !== entry.generation) {
-              params.settle("aborted");
-              return;
-            }
-            if (compacted) {
-              entry.agent.replaceMessages(compacted);
-              turn.lastError = "";
-              turn.lastErrorMessage = void 0;
-              runAttempt();
-              return;
-            }
-          } catch (compactErr) {
-            params.log?.("warn", `[runtime-agents] auto-compaction failed for ${entry.agentId}: ${compactErr instanceof Error ? compactErr.message : String(compactErr)}`);
-          }
-        }
-        if (cls.retryable && turn.retriesAttempted < entry.maxRetries) {
-          entry.agent.replaceMessages(dropTrailingFailedAssistant(entry.agent.state.messages));
-          const attemptIdx = turn.retriesAttempted;
-          turn.retriesAttempted += 1;
-          turn.lastError = "";
-          turn.lastErrorMessage = void 0;
-          const delayMs = computeRuntimeAgentBackoffMs(attemptIdx, entry.retryBaseDelayMs);
-          turn.retryTimer = setTimeout(() => {
-            turn.retryTimer = void 0;
-            if (entry.disposed || turn.settled || turn.aborted || turn.generation !== entry.generation) return;
-            runAttempt();
-          }, delayMs);
-          return;
-        }
-        if (!entry.disposed && !turn.settled && turn.generation === entry.generation) {
-          params.emitError(finalError);
-        }
-        params.settle("error", finalError);
-      };
-      attemptPromise.then(
-        () => {
-          void handleFinished();
-        },
-        (err) => {
-          void handleFinished(err);
-        }
-      );
-    };
-    runAttempt(params.userMessage);
-  }
 
   // src/runtime-agent-schema.ts
   var VALID_TOOL_NAME = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -57824,6 +58227,14 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
   function normalizeMaxMessages(value) {
     if (typeof value !== "number" || !Number.isFinite(value)) return 0;
     return value > 0 ? Math.floor(value) : 0;
+  }
+  function normalizeModelClass(value) {
+    if (typeof value !== "string") return void 0;
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "light" || normalized === "balanced" || normalized === "strong") {
+      return normalized;
+    }
+    return void 0;
   }
   function extractTextFromMessage(message) {
     if (!message || typeof message !== "object" || !("content" in message)) return "";
@@ -58164,6 +58575,375 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
     return { tools, names };
   }
 
+  // src/runtime-agent-recovery.ts
+  function dropTrailingFailedAssistant(messages) {
+    const copy = messages.slice();
+    const last = copy[copy.length - 1];
+    if (last && last.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted")) {
+      copy.pop();
+    }
+    return copy;
+  }
+  async function compactRuntimeAgentHistory(params) {
+    const cleaned = dropTrailingFailedAssistant(params.messages);
+    if (cleaned.length < 2) return null;
+    if (!params.apiKey && !params.summarize) return null;
+    const summary2 = params.summarize ? await params.summarize(cleaned, params.model, params.apiKey ?? "") : await createCompactionSummary(cleaned, { model: params.model, apiKey: params.apiKey ?? "" });
+    if (!summary2.trim()) return null;
+    const compacted = buildCompactedHistory(collectRealUserMessages(cleaned), summary2);
+    return compacted.length > 0 ? compacted : null;
+  }
+  function shouldCompactProactively(messages, model) {
+    if (!model || !model.contextWindow || model.contextWindow <= 0 || messages.length < 2) return false;
+    const limit = getAutoCompactTokenLimit(model.contextWindow, DEFAULT_COMPACTION_CONFIG.reserveTokens);
+    if (limit === void 0) return false;
+    const estimate = estimateContextTokens(messages);
+    return estimate.tokens > limit;
+  }
+  function buildRuntimeRetryPolicy(maxRetries, baseDelayMs) {
+    if (maxRetries <= 0) return void 0;
+    const networkBudget = Math.max(maxRetries, UNITY_TRANSIENT_NETWORK_MAX_RETRIES);
+    const totalBudget = Math.max(maxRetries, networkBudget, UNITY_RETRY_TOTAL_MAX_RETRIES);
+    return createUnityRetryPolicy({
+      maxRetries,
+      baseDelayMs,
+      maxRetriesForFailure: (failure2) => failure2.kind === "transient_network" ? networkBudget : maxRetries,
+      maxTotalRetries: totalBudget
+    });
+  }
+  function modelKey(model) {
+    return model ? `${model.provider}/${model.id}` : "";
+  }
+  function runRuntimeAgentTurnWithRecovery(params) {
+    const { entry, turn } = params;
+    const generation = turn.generation;
+    const retryPolicy = buildRuntimeRetryPolicy(entry.maxRetries, entry.retryBaseDelayMs);
+    let retryEpisode = new AgentSessionRetryEpisode(retryPolicy);
+    const triedModelKeys = /* @__PURE__ */ new Set();
+    const initialKey = modelKey(entry.agent.state.model);
+    if (initialKey) triedModelKeys.add(initialKey);
+    const isStale = () => entry.disposed || turn.settled || turn.aborted || turn.generation !== generation;
+    const clearFlightIfCurrent = () => {
+      if (entry.generation === generation || entry.activeTurn === turn) {
+        entry.promptInFlight = false;
+        entry.aborting = false;
+      } else if (!entry.activeTurn && !entry.agent.state.isStreaming) {
+        entry.promptInFlight = false;
+        entry.aborting = false;
+      }
+    };
+    const trySwitchFallbackModel = (reason) => {
+      if (turn.toolCallCount > 0 || !params.selectNextFallbackCandidate) return false;
+      const next = params.selectNextFallbackCandidate(triedModelKeys);
+      if (!next) return false;
+      const nextKey = modelKey(next.model);
+      if (!nextKey || triedModelKeys.has(nextKey)) return false;
+      triedModelKeys.add(nextKey);
+      entry.agent.replaceMessages(dropTrailingFailedAssistant(entry.agent.state.messages));
+      entry.agent.setModel(next.model);
+      entry.provider = next.model.provider;
+      entry.modelId = next.model.id;
+      entry.resolvedApiKey = next.apiKey;
+      entry.activeTurnApiKey = next.apiKey;
+      turn.lastError = "";
+      turn.lastErrorMessage = void 0;
+      retryEpisode = new AgentSessionRetryEpisode(retryPolicy);
+      params.log?.(
+        "warn",
+        `[runtime-agents] ${entry.agentId} switching fallback model to ${nextKey} after ${reason}`
+      );
+      return true;
+    };
+    const runAttempt = (initialMessage) => {
+      if (isStale()) {
+        params.settle("aborted");
+        return;
+      }
+      entry.promptInFlight = true;
+      const attemptPromise = initialMessage ? entry.agent.prompt(initialMessage) : entry.agent.continue();
+      const handleFinished = async (caughtError) => {
+        clearFlightIfCurrent();
+        if (turn.settled) return;
+        const caughtText = caughtError !== void 0 ? caughtError instanceof Error ? caughtError.message : String(caughtError) : "";
+        const finalError = caughtText || turn.lastError || entry.agent.state.error || "";
+        if (turn.aborted || caughtText && /aborted/i.test(caughtText)) {
+          params.settle("aborted");
+          return;
+        }
+        if (!finalError) {
+          retryEpisode.succeed();
+          params.settle("completed");
+          return;
+        }
+        if (entry.disposed || turn.generation !== entry.generation) {
+          params.settle("aborted");
+          return;
+        }
+        const cls = createFailureClassification(
+          {
+            errorMessage: finalError,
+            message: turn.lastErrorMessage,
+            phase: "request"
+          },
+          retryPolicy ?? createUnityRetryPolicy({ maxRetries: 0 }),
+          classifyUnityFailure
+        );
+        if (cls.userAbort) {
+          params.settle("aborted");
+          return;
+        }
+        if ((cls.compactable || isUnityContextOverflowError(finalError)) && entry.autoCompact && !turn.compactedInTurn) {
+          turn.compactedInTurn = true;
+          try {
+            const compacted = await compactRuntimeAgentHistory({
+              messages: entry.agent.state.messages,
+              model: entry.agent.state.model,
+              apiKey: entry.activeTurnApiKey,
+              summarize: params.summarizeCompaction
+            });
+            if (isStale()) {
+              params.settle("aborted");
+              return;
+            }
+            if (compacted) {
+              entry.agent.replaceMessages(compacted);
+              turn.lastError = "";
+              turn.lastErrorMessage = void 0;
+              runAttempt();
+              return;
+            }
+          } catch (compactErr) {
+            params.log?.(
+              "warn",
+              `[runtime-agents] auto-compaction failed for ${entry.agentId}: ${compactErr instanceof Error ? compactErr.message : String(compactErr)}`
+            );
+          }
+        }
+        if (isDefaultQuotaExhaustedError(finalError) && trySwitchFallbackModel("quota_exhausted")) {
+          runAttempt();
+          return;
+        }
+        const decision = retryEpisode.next(cls);
+        if (decision.action === "retry") {
+          entry.agent.replaceMessages(dropTrailingFailedAssistant(entry.agent.state.messages));
+          turn.retriesAttempted += 1;
+          turn.lastError = "";
+          turn.lastErrorMessage = void 0;
+          turn.retryTimer = setTimeout(() => {
+            turn.retryTimer = void 0;
+            if (isStale()) return;
+            runAttempt();
+          }, decision.delayMs);
+          return;
+        }
+        if (decision.action === "exhausted" && trySwitchFallbackModel(`retry_exhausted:${decision.reason}`)) {
+          runAttempt();
+          return;
+        }
+        if (!entry.disposed && !turn.settled && turn.generation === entry.generation) {
+          params.emitError(finalError);
+        }
+        params.settle("error", finalError);
+      };
+      attemptPromise.then(
+        () => {
+          void handleFinished();
+        },
+        (err) => {
+          void handleFinished(err);
+        }
+      );
+    };
+    if (entry.autoCompact && shouldCompactProactively(entry.agent.state.messages, entry.agent.state.model)) {
+      turn.compactedInTurn = true;
+      entry.promptInFlight = true;
+      void compactRuntimeAgentHistory({
+        messages: entry.agent.state.messages,
+        model: entry.agent.state.model,
+        apiKey: entry.activeTurnApiKey,
+        summarize: params.summarizeCompaction
+      }).then((compacted) => {
+        clearFlightIfCurrent();
+        if (isStale()) {
+          params.settle("aborted");
+          return;
+        }
+        if (compacted) {
+          entry.agent.replaceMessages(compacted);
+        }
+        runAttempt(params.userMessage);
+      }).catch((compactErr) => {
+        clearFlightIfCurrent();
+        params.log?.(
+          "warn",
+          `[runtime-agents] proactive auto-compaction failed for ${entry.agentId}: ${compactErr instanceof Error ? compactErr.message : String(compactErr)}`
+        );
+        if (isStale()) {
+          params.settle("aborted");
+          return;
+        }
+        runAttempt(params.userMessage);
+      });
+      return;
+    }
+    runAttempt(params.userMessage);
+  }
+  function selectRuntimeAgentFallbackCandidate(params) {
+    if (!params.modelClass && !params.fallbackOnQuotaExhausted) return null;
+    if (!params.resolveModelClassCandidates) return null;
+    const classes = params.modelClass ? [params.modelClass] : ["balanced", "light", "strong"];
+    for (const modelClass of classes) {
+      for (const candidate of params.resolveModelClassCandidates(modelClass)) {
+        const key = `${candidate.model.provider}/${candidate.model.id}`;
+        if (!params.triedModelKeys.has(key) && candidate.apiKey) {
+          return candidate;
+        }
+      }
+    }
+    return null;
+  }
+  function invokeRuntimeAgentRpc(target, method, argsJson, makeError) {
+    let args = {};
+    if (typeof argsJson === "string" && argsJson.trim()) {
+      try {
+        const parsed = JSON.parse(argsJson);
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          return JSON.stringify(makeError("INVALID_JSON", "Arguments must be a JSON object."));
+        }
+        args = parsed;
+      } catch (error) {
+        return JSON.stringify(makeError("INVALID_JSON", error instanceof Error ? error.message : String(error)));
+      }
+    }
+    let result;
+    switch (method) {
+      case "create":
+        result = target.create(args);
+        break;
+      case "send":
+        result = target.send(args);
+        break;
+      case "abort":
+        result = target.abort(args);
+        break;
+      case "reset":
+        result = target.reset(args);
+        break;
+      case "update_config":
+        result = target.updateConfig(args);
+        break;
+      case "resolve_tool_call":
+        result = target.resolveToolCall(args);
+        break;
+      case "get_state":
+        result = target.getState(String(args.agentId || ""));
+        break;
+      case "export_messages":
+        result = target.exportMessages(String(args.agentId || ""));
+        break;
+      case "import_messages":
+        result = target.importMessages(args);
+        break;
+      case "list":
+        result = target.list();
+        break;
+      case "dispose":
+        result = target.dispose(String(args.agentId || ""));
+        break;
+      case "dispose_all":
+        result = target.disposeAll();
+        break;
+      default:
+        result = makeError("UNKNOWN_METHOD", `Unsupported runtime agent method: ${method}`);
+        break;
+    }
+    return JSON.stringify(result);
+  }
+  function attachRuntimeAgentSubscription(entry, emit) {
+    return entry.agent.subscribe((event) => {
+      if (entry.disposed) return;
+      const turn = entry.activeTurn;
+      if (!turn || turn.settled || turn.generation !== entry.generation) return;
+      switch (event.type) {
+        case "message_update": {
+          const inner = event.assistantMessageEvent;
+          if (inner && inner.type === "text_delta" && typeof inner.delta === "string" && inner.delta.length > 0) {
+            turn.lastAssistantText = extractTextFromMessage(event.message);
+            emit({
+              agentId: entry.agentId,
+              type: "text_delta",
+              turnId: turn.turnId,
+              generation: turn.generation,
+              delta: inner.delta
+            });
+          }
+          break;
+        }
+        case "message_end": {
+          if (messageRole2(event.message) === "assistant") {
+            const text = extractTextFromMessage(event.message);
+            if (text) turn.lastAssistantText = text;
+            const stop = messageStopReason2(event.message);
+            if (stop === "error") {
+              turn.lastError = messageErrorText2(event.message) || "Request failed";
+              turn.lastErrorMessage = event.message;
+            } else if (stop === "aborted") {
+              turn.aborted = true;
+            } else {
+              addRuntimeAgentUsage(turn.usage, extractMessageUsage(event.message));
+            }
+          }
+          break;
+        }
+        case "tool_execution_start": {
+          turn.toolCallCount += 1;
+          let argsJson = "{}";
+          try {
+            argsJson = JSON.stringify(event.args ?? {});
+          } catch {
+            argsJson = "{}";
+          }
+          emit({
+            agentId: entry.agentId,
+            type: "tool_start",
+            turnId: turn.turnId,
+            generation: turn.generation,
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            argsJson
+          });
+          break;
+        }
+        case "tool_execution_end": {
+          let argsJson = "{}";
+          try {
+            argsJson = JSON.stringify(event.args ?? {});
+          } catch {
+            argsJson = "{}";
+          }
+          emit({
+            agentId: entry.agentId,
+            type: "tool_end",
+            turnId: turn.turnId,
+            generation: turn.generation,
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            argsJson,
+            resultText: extractToolResultText(event.result),
+            isError: event.isError === true
+          });
+          break;
+        }
+        // NOTE: Do NOT call settleTurn inside `agent_end`: Agent.prompt() has
+        // not yet executed its `finally` block releasing `runningPrompt`.
+        // Terminal turn_end is emitted exclusively from `promptPromise`'s
+        // completion handler so re-entrant Send() from OnTurnEnd succeeds.
+        default:
+          break;
+      }
+    });
+  }
+
   // src/runtime-agent-manager.ts
   var RuntimeAgentManager = class {
     deps;
@@ -58288,90 +59068,9 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
         messageCount: entry.agent.state.messages.length,
         usage: cloneRuntimeAgentUsage(turn.usage),
         durationMs: Math.max(0, Date.now() - turn.startedAt),
-        retriesAttempted: turn.retriesAttempted
-      });
-    }
-    attachAgentSubscription(entry) {
-      return entry.agent.subscribe((event) => {
-        if (entry.disposed) return;
-        const turn = entry.activeTurn;
-        if (!turn || turn.settled || turn.generation !== entry.generation) return;
-        switch (event.type) {
-          case "message_update": {
-            const inner = event.assistantMessageEvent;
-            if (inner && inner.type === "text_delta" && typeof inner.delta === "string" && inner.delta.length > 0) {
-              turn.lastAssistantText = extractTextFromMessage(event.message);
-              this.safeEmit({
-                agentId: entry.agentId,
-                type: "text_delta",
-                turnId: turn.turnId,
-                generation: turn.generation,
-                delta: inner.delta
-              });
-            }
-            break;
-          }
-          case "message_end": {
-            if (messageRole2(event.message) === "assistant") {
-              const text = extractTextFromMessage(event.message);
-              if (text) turn.lastAssistantText = text;
-              const stop = messageStopReason2(event.message);
-              if (stop === "error") {
-                turn.lastError = messageErrorText2(event.message) || "Request failed";
-                turn.lastErrorMessage = event.message;
-              } else if (stop === "aborted") {
-                turn.aborted = true;
-              } else {
-                addRuntimeAgentUsage(turn.usage, extractMessageUsage(event.message));
-              }
-            }
-            break;
-          }
-          case "tool_execution_start": {
-            let argsJson = "{}";
-            try {
-              argsJson = JSON.stringify(event.args ?? {});
-            } catch {
-              argsJson = "{}";
-            }
-            this.safeEmit({
-              agentId: entry.agentId,
-              type: "tool_start",
-              turnId: turn.turnId,
-              generation: turn.generation,
-              toolCallId: event.toolCallId,
-              toolName: event.toolName,
-              argsJson
-            });
-            break;
-          }
-          case "tool_execution_end": {
-            let argsJson = "{}";
-            try {
-              argsJson = JSON.stringify(event.args ?? {});
-            } catch {
-              argsJson = "{}";
-            }
-            this.safeEmit({
-              agentId: entry.agentId,
-              type: "tool_end",
-              turnId: turn.turnId,
-              generation: turn.generation,
-              toolCallId: event.toolCallId,
-              toolName: event.toolName,
-              argsJson,
-              resultText: extractToolResultText(event.result),
-              isError: event.isError === true
-            });
-            break;
-          }
-          // NOTE: Do NOT call settleTurn inside `agent_end`: Agent.prompt() has
-          // not yet executed its `finally` block releasing `runningPrompt`.
-          // Terminal turn_end is emitted exclusively from `promptPromise`'s
-          // completion handler so re-entrant Send() from OnTurnEnd succeeds.
-          default:
-            break;
-        }
+        retriesAttempted: turn.retriesAttempted,
+        provider: entry.provider,
+        modelId: entry.modelId
       });
     }
     launchPromptTurn(entry, userMessage, turnId) {
@@ -58386,7 +59085,8 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
         lastError: "",
         usage: emptyRuntimeAgentUsage(),
         retriesAttempted: 0,
-        compactedInTurn: false
+        compactedInTurn: false,
+        toolCallCount: 0
       };
       entry.activeTurn = turn;
       entry.activeTurnApiKey = entry.resolvedApiKey;
@@ -58404,6 +59104,12 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
         turn,
         userMessage,
         summarizeCompaction: this.deps.summarizeCompaction,
+        selectNextFallbackCandidate: (triedModelKeys) => selectRuntimeAgentFallbackCandidate({
+          modelClass: entry.modelClass,
+          fallbackOnQuotaExhausted: entry.fallbackOnQuotaExhausted,
+          triedModelKeys,
+          resolveModelClassCandidates: this.deps.resolveModelClassCandidates
+        }),
         log: this.deps.log,
         emitError: (errText) => {
           this.safeEmit({
@@ -58459,6 +59165,8 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
         pendingToolCallCount: entry.pendingTools.size,
         provider: entry.provider,
         modelId: entry.modelId,
+        ...entry.modelClass ? { modelClass: entry.modelClass } : {},
+        ...entry.fallbackOnQuotaExhausted ? { fallbackOnQuotaExhausted: true } : {},
         configured: entry.configured,
         toolNames: entry.toolNames.slice(),
         lastError: entry.lastError,
@@ -58468,6 +59176,23 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
         turnCount: entry.turnCount,
         totalUsage: cloneRuntimeAgentUsage(entry.totalUsage)
       };
+    }
+    resolveModelForAgent(options) {
+      const hasExplicitTuple = Boolean(String(options.provider || "").trim() || String(options.modelId || "").trim());
+      if (!hasExplicitTuple && options.modelClass && this.deps.resolveModelClassCandidates) {
+        const candidates = this.deps.resolveModelClassCandidates(options.modelClass);
+        const primary = candidates[0];
+        if (primary) {
+          return { model: primary.model, apiKey: primary.apiKey, configured: true };
+        }
+      }
+      return this.deps.resolveModel({
+        provider: options.provider,
+        modelId: options.modelId,
+        baseUrl: options.baseUrl,
+        apiProtocol: options.apiProtocol,
+        apiKey: options.apiKey
+      });
     }
     create(args = {}) {
       const requestedId = typeof args.agentId === "string" ? args.agentId.trim() : "";
@@ -58483,12 +59208,15 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
         const code = isRecord17(error) && typeof error.code === "string" ? error.code : "INVALID_TOOL_SCHEMA";
         return makeErrorResult(code, error instanceof Error ? error.message : String(error));
       }
-      const resolved = this.deps.resolveModel({
+      const modelClass = normalizeModelClass(args.modelClass);
+      const fallbackOnQuotaExhausted = args.fallbackOnQuotaExhausted === true || modelClass !== void 0;
+      const resolved = this.resolveModelForAgent({
         provider: args.provider,
         modelId: args.modelId,
         baseUrl: args.baseUrl,
         apiProtocol: args.apiProtocol,
-        apiKey: args.apiKey
+        apiKey: args.apiKey,
+        modelClass
       });
       const thinkingLevel = normalizeThinkingLevel(args.thinkingLevel, "off");
       const steeringMode = normalizeQueueMode(args.steeringMode, "all");
@@ -58530,6 +59258,8 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
         baseUrl: String(args.baseUrl || ""),
         apiProtocol: String(args.apiProtocol || ""),
         explicitApiKey: String(args.apiKey || ""),
+        modelClass,
+        fallbackOnQuotaExhausted,
         configured: resolved.configured,
         resolvedApiKey: resolved.apiKey,
         maxMessages,
@@ -58541,7 +59271,7 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
         toolNames: builtTools.names,
         lastError: ""
       };
-      entry.unsubscribe = this.attachAgentSubscription(entry);
+      entry.unsubscribe = attachRuntimeAgentSubscription(entry, (payload) => this.safeEmit(payload));
       this.agents.set(agentId, entry);
       return {
         ok: true,
@@ -58578,26 +59308,13 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
         this.launchPromptTurn(entry, userMessage, turnId);
         return { ok: true, agentId: entry.agentId, turnId, mode, queued: false };
       }
-      if (mode === "steer") {
+      if (mode === "steer" || mode === "follow_up") {
         if (entry.pendingInterrupt !== null || entry.aborting) {
           return makeErrorResult("AGENT_BUSY", "Runtime agent is aborting or transitioning after an interrupt.");
         }
         if (entry.activeTurn !== null && !entry.activeTurn.settled) {
-          entry.agent.steer(userMessage);
-          return { ok: true, agentId: entry.agentId, turnId: entry.activeTurn.turnId, mode, queued: true };
-        }
-        if (isBusy) {
-          return makeErrorResult("AGENT_BUSY", "Runtime agent is settling a prior turn.");
-        }
-        this.launchPromptTurn(entry, userMessage, turnId);
-        return { ok: true, agentId: entry.agentId, turnId, mode, queued: false };
-      }
-      if (mode === "follow_up") {
-        if (entry.pendingInterrupt !== null || entry.aborting) {
-          return makeErrorResult("AGENT_BUSY", "Runtime agent is aborting or transitioning after an interrupt.");
-        }
-        if (entry.activeTurn !== null && !entry.activeTurn.settled) {
-          entry.agent.followUp(userMessage);
+          if (mode === "steer") entry.agent.steer(userMessage);
+          else entry.agent.followUp(userMessage);
           return { ok: true, agentId: entry.agentId, turnId: entry.activeTurn.turnId, mode, queued: true };
         }
         if (isBusy) {
@@ -58701,7 +59418,7 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
       if (!entry || entry.disposed) {
         return makeErrorResult("AGENT_NOT_FOUND", `Runtime agent not found: ${args?.agentId || ""}`);
       }
-      const modelChanged = args.provider !== void 0 || args.modelId !== void 0 || args.baseUrl !== void 0 || args.apiProtocol !== void 0 || args.apiKey !== void 0;
+      const modelChanged = args.provider !== void 0 || args.modelId !== void 0 || args.baseUrl !== void 0 || args.apiProtocol !== void 0 || args.apiKey !== void 0 || args.modelClass !== void 0;
       const toolsChanged = args.tools !== void 0;
       if ((modelChanged || toolsChanged) && this.isAgentBusy(entry)) {
         return makeErrorResult(
@@ -58745,21 +59462,31 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
       if (args.autoCompact !== void 0) {
         entry.autoCompact = args.autoCompact === true;
       }
+      if (args.fallbackOnQuotaExhausted !== void 0) {
+        entry.fallbackOnQuotaExhausted = args.fallbackOnQuotaExhausted === true;
+      }
       if (modelChanged) {
-        const nextProvider = args.provider !== void 0 ? String(args.provider || "") : entry.provider;
-        const nextModelId = args.modelId !== void 0 ? String(args.modelId || "") : entry.modelId;
+        const nextModelClass = args.modelClass !== void 0 ? normalizeModelClass(args.modelClass) : entry.modelClass;
+        const modelClassOnlyChange = args.modelClass !== void 0 && args.provider === void 0 && args.modelId === void 0 && args.baseUrl === void 0 && args.apiProtocol === void 0 && args.apiKey === void 0;
+        const nextProvider = modelClassOnlyChange ? "" : args.provider !== void 0 ? String(args.provider || "") : entry.provider;
+        const nextModelId = modelClassOnlyChange ? "" : args.modelId !== void 0 ? String(args.modelId || "") : entry.modelId;
         const providerChanged = args.provider !== void 0 && nextProvider !== entry.provider;
-        const nextBaseUrl = args.baseUrl !== void 0 ? String(args.baseUrl || "") : providerChanged ? "" : entry.baseUrl;
-        const nextApiProtocol = args.apiProtocol !== void 0 ? String(args.apiProtocol || "") : providerChanged ? "" : entry.apiProtocol;
-        const endpointChanged = providerChanged || nextBaseUrl !== entry.baseUrl;
-        const nextApiKey = args.apiKey !== void 0 ? String(args.apiKey || "") : endpointChanged ? "" : entry.explicitApiKey;
-        const resolved = this.deps.resolveModel({
+        const nextBaseUrl = modelClassOnlyChange ? "" : args.baseUrl !== void 0 ? String(args.baseUrl || "") : providerChanged ? "" : entry.baseUrl;
+        const nextApiProtocol = modelClassOnlyChange ? "" : args.apiProtocol !== void 0 ? String(args.apiProtocol || "") : providerChanged ? "" : entry.apiProtocol;
+        const endpointChanged = modelClassOnlyChange || providerChanged || nextBaseUrl !== entry.baseUrl;
+        const nextApiKey = modelClassOnlyChange ? "" : args.apiKey !== void 0 ? String(args.apiKey || "") : endpointChanged ? "" : entry.explicitApiKey;
+        const resolved = this.resolveModelForAgent({
           provider: nextProvider,
           modelId: nextModelId,
           baseUrl: nextBaseUrl,
           apiProtocol: nextApiProtocol,
-          apiKey: nextApiKey
+          apiKey: nextApiKey,
+          modelClass: nextModelClass
         });
+        entry.modelClass = nextModelClass;
+        if (nextModelClass !== void 0 && args.fallbackOnQuotaExhausted === void 0) {
+          entry.fallbackOnQuotaExhausted = true;
+        }
         entry.provider = resolved.model.provider || nextProvider;
         entry.modelId = resolved.model.id || nextModelId;
         entry.baseUrl = nextBaseUrl;
@@ -58900,63 +59627,25 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
       return { ok: true, disposedCount: ids.length };
     }
     invoke(method, argsJson) {
-      let args = {};
-      if (typeof argsJson === "string" && argsJson.trim()) {
-        try {
-          const parsed = JSON.parse(argsJson);
-          if (!isRecord17(parsed)) {
-            return JSON.stringify(makeErrorResult("INVALID_JSON", "Arguments must be a JSON object."));
-          }
-          args = parsed;
-        } catch (error) {
-          return JSON.stringify(
-            makeErrorResult("INVALID_JSON", error instanceof Error ? error.message : String(error))
-          );
-        }
-      }
-      let result;
-      switch (method) {
-        case "create":
-          result = this.create(args);
-          break;
-        case "send":
-          result = this.send(args);
-          break;
-        case "abort":
-          result = this.abort(args);
-          break;
-        case "reset":
-          result = this.reset(args);
-          break;
-        case "update_config":
-          result = this.updateConfig(args);
-          break;
-        case "resolve_tool_call":
-          result = this.resolveToolCall(args);
-          break;
-        case "get_state":
-          result = this.getState(String(args.agentId || ""));
-          break;
-        case "export_messages":
-          result = this.exportMessages(String(args.agentId || ""));
-          break;
-        case "import_messages":
-          result = this.importMessages(args);
-          break;
-        case "list":
-          result = this.list();
-          break;
-        case "dispose":
-          result = this.dispose(String(args.agentId || ""));
-          break;
-        case "dispose_all":
-          result = this.disposeAll();
-          break;
-        default:
-          result = makeErrorResult("UNKNOWN_METHOD", `Unsupported runtime agent method: ${method}`);
-          break;
-      }
-      return JSON.stringify(result);
+      return invokeRuntimeAgentRpc(
+        {
+          create: (a) => this.create(a),
+          send: (a) => this.send(a),
+          abort: (a) => this.abort(a),
+          reset: (a) => this.reset(a),
+          updateConfig: (a) => this.updateConfig(a),
+          resolveToolCall: (a) => this.resolveToolCall(a),
+          getState: (id) => this.getState(id),
+          exportMessages: (id) => this.exportMessages(id),
+          importMessages: (a) => this.importMessages(a),
+          list: () => this.list(),
+          dispose: (id) => this.dispose(id),
+          disposeAll: () => this.disposeAll()
+        },
+        method,
+        argsJson,
+        makeErrorResult
+      );
     }
   };
   function installRuntimeAgentManager(deps) {
@@ -59475,6 +60164,14 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
     installRuntimeAgentManager({
       bridgeId,
       resolveModel: (options) => resolveUnityRuntimeAgentModel(host, options),
+      resolveModelClassCandidates: (modelClass) => {
+        const provider = host.getProvider();
+        const modelId = host.getModelId();
+        const apiKey = host.getRuntimeApiKeyOverride() || host.getRuntimeApiKeyFor(provider, modelId);
+        return resolveUnityModelClassCandidates(bridge2, modelClass, {
+          runtimeCredential: provider && modelId && apiKey ? { provider, modelId, apiKey } : null
+        });
+      },
       emitEvent: (payload) => {
         bridge2.sendToUnity("runtime_agent_event", payload);
       },
@@ -60181,6 +60878,124 @@ ${loadedText}${errorText}`);
 ${loaded.join("\n")}` : "No project extensions loaded. Add .js/.ts files under Assets/Pie/Extensions or configure additional search paths in Pie Settings.");
         return true;
       }
+      if (command === "/think") {
+        const model = host.getActiveModel ? host.getActiveModel() : host.agent.state.model;
+        const cap = getModelThinkingCapabilities(model);
+        const supported = cap.wireConfigurable ? cap.supportedLevels : cap.reasoningCapable ? PORTABLE_THINKING_LEVELS : ["off"];
+        const rawLevel = rest[0]?.trim();
+        if (!rawLevel) {
+          const requested = host.agent.state.thinkingLevel ?? "off";
+          const resolved = resolveThinkingSelection(model, requested);
+          const summary2 = describeThinkingLevel(model, resolved.effective);
+          const clampNote = resolved.clamped ? ` (requested "${requested}", effective "${resolved.effective}")` : "";
+          host.emitLocalAssistantMessage(
+            `Current thinking level: ${resolved.effective}${clampNote}
+${summary2}
+Supported levels for ${model.provider}/${model.id}: ${supported.join(", ")}`
+          );
+          return true;
+        }
+        const validation = validateExplicitThinkingSelection(model, rawLevel);
+        if (!validation.ok) {
+          host.emitLocalAssistantMessage(validation.error);
+          return true;
+        }
+        if (host.applyThinkingLevel) {
+          host.applyThinkingLevel(validation.level);
+        } else {
+          host.agent.setThinkingLevel(validation.level);
+        }
+        const desc = describeThinkingLevel(model, validation.resolved.effective);
+        host.emitLocalAssistantMessage(
+          `Thinking level set to ${validation.level} (${desc}).`
+        );
+        return true;
+      }
+      if (command === "/compact") {
+        const existingMessages = host.agent.state.messages.slice();
+        if (existingMessages.length === 0) {
+          host.emitLocalAssistantMessage("Nothing to compact yet.");
+          return true;
+        }
+        const model = host.getActiveModel ? host.getActiveModel() : host.agent.state.model;
+        const apiKey = host.getActiveApiKey ? host.getActiveApiKey() : void 0;
+        if (!host.hasConfiguredModelSelection() || !apiKey && !host.summarizeCompaction) {
+          host.emitLocalAssistantMessage(host.getModelSelectionWarning());
+          return true;
+        }
+        await wait2(() => host.persistCurrentSession());
+        const sessionManager = host.agentSessionController.sessionManager;
+        const preparation = prepareSessionCompaction({
+          sessionManager,
+          messages: host.agent.state.messages.slice(),
+          budgetTokens: model.contextWindow
+        });
+        if (preparation.entries.length === 0) {
+          host.emitLocalAssistantMessage("Need at least one real user message before compacting.");
+          return true;
+        }
+        const customInstructions = rest.join(" ").trim() || void 0;
+        const tokensBefore = preparation.inputTokens;
+        const messagesBefore = host.agent.state.messages.length;
+        let summary2;
+        try {
+          summary2 = await wait2(
+            () => host.summarizeCompaction ? host.summarizeCompaction(preparation.messages, model, apiKey ?? "", customInstructions) : createCompactionSummary(preparation.messages, {
+              model,
+              apiKey: apiKey ?? "",
+              systemPrompt: host.agent.state.systemPrompt,
+              ...customInstructions ? { customInstructions } : {}
+            })
+          );
+        } catch (error) {
+          if (turn && !turn.isCurrent) {
+            return true;
+          }
+          host.emitLocalAssistantMessage(
+            `Compaction failed: ${error instanceof Error ? error.message : String(error)}`
+          );
+          return true;
+        }
+        if (turn && !turn.isCurrent) {
+          return true;
+        }
+        const verified = verifyPreparedCompactionCommit({
+          preparation,
+          sessionManager,
+          messages: host.agent.state.messages,
+          result: {
+            summary: summary2,
+            retainedTail: preparation.retainedTail.retainedTail,
+            tokensBefore
+          }
+        });
+        if (verified.ok === false) {
+          host.emitLocalAssistantMessage(
+            verified.kind === "stale" ? "Session changed during compaction; nothing was published." : `Compaction abandoned: ${verified.reason}`
+          );
+          return true;
+        }
+        sessionManager.appendCompactionCheckpoint({
+          summary: summary2,
+          checkpointSummary: verified.checkpointSummary,
+          retainedTail: verified.retainedTail,
+          tokensBefore,
+          excludeFailure: preparation.excludedFailure
+        });
+        const compactedMessages = sessionManager.getMessages();
+        host.agent.replaceMessages(compactedMessages);
+        host.agentSessionController.syncFromActiveSession();
+        await wait2(() => host.persistCurrentSession());
+        if (turn && !turn.isCurrent) {
+          return true;
+        }
+        host.emitSessionSync?.({ full: true });
+        const tokensAfter = verified.gain.projectedTokens;
+        host.emitLocalAssistantMessage(
+          `Compacted session history (${messagesBefore} -> ${compactedMessages.length} messages, ~${tokensBefore} -> ~${tokensAfter} tokens). Pre-compaction history remains searchable via search_context.`
+        );
+        return true;
+      }
       if (command === "/init") {
         const force = rest.includes("--force");
         const agentsPath = getProjectAgentsPath(host.projectRoot);
@@ -60210,7 +61025,7 @@ ${initialAgentsFile}`
       }
       if (/^\/[a-z][a-z0-9_-]*$/i.test(command)) {
         host.emitLocalAssistantMessage(
-          `Unknown command "${command}". Supported local commands: /model, /new, /resume, /tree, /fork, /memory, /skills, /extensions, /init, /self-check, /session-check, /debug-stream.`
+          `Unknown command "${command}". Supported local commands: /model, /think, /compact, /new, /resume, /tree, /fork, /memory, /skills, /extensions, /init, /self-check, /session-check, /debug-stream.`
         );
         return true;
       }
@@ -60642,6 +61457,7 @@ ${initialAgentsFile}`
   function createUnitySubagentTool(options) {
     let cachedSkills;
     const capability = createSubagentCapability({
+      sessionStore: options.sessionStore,
       get apiKey() {
         return options.getActiveApiKey();
       },
@@ -60661,12 +61477,23 @@ ${initialAgentsFile}`
         }
       },
       yoloMode: false,
+      recovery: {
+        policy: createUnityRetryPolicy(),
+        classifyFailure: (context) => classifyUnityFailure(context)
+      },
+      resolveModelClass: options.resolveModelClass,
+      resolveModelClassCandidates: options.resolveModelClassCandidates,
+      resolveModelRef: options.resolveModelRef,
       getParentTools: () => options.getParentTools().map((tool) => ({
         name: tool.name,
         description: tool.description,
         parameters: tool.parameters
       })),
-      createRuntimeTools: () => options.getRuntimeTools().filter((tool) => tool.name !== "spawn_subagents_parallel"),
+      // Never expose parent-only tools (recursive subagent spawning or parent
+      // session history search_context) to child agents.
+      createRuntimeTools: () => options.getRuntimeTools().filter(
+        (tool) => tool.name !== "spawn_subagents_parallel" && tool.name !== "search_context"
+      ),
       createAgent: ({ systemPrompt, model, tools, apiKey, thinkingLevel, streamFn }) => new Agent({
         initialState: {
           systemPrompt,
@@ -60681,6 +61508,220 @@ ${initialAgentsFile}`
       debugLog: (module, message, data2) => options.trace.noteRuntimeEvent("subagent_debug", { module, message, data: data2 })
     });
     return capability.tools[0];
+  }
+
+  // src/unity-subagent-session-store.ts
+  var MAX_RECORD_BYTES = 4 * 1024 * 1024;
+  var SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]+$/;
+  function isSafeSessionId(id) {
+    return SAFE_SESSION_ID_RE.test(id) && id !== "." && id !== "..";
+  }
+  function isRecord20(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+  function utf8ByteLength4(text) {
+    let bytes = 0;
+    for (let i2 = 0; i2 < text.length; i2 += 1) {
+      const code = text.charCodeAt(i2);
+      if (code < 128) bytes += 1;
+      else if (code < 2048) bytes += 2;
+      else if (code >= 55296 && code <= 56319 && i2 + 1 < text.length) {
+        const next = text.charCodeAt(i2 + 1);
+        if (next >= 56320 && next <= 57343) {
+          bytes += 4;
+          i2 += 1;
+          continue;
+        }
+        bytes += 3;
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
+  function resolveUnitySubagentSessionsDir(sessionsDir) {
+    const normalized = String(sessionsDir || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const parentDir = normalized.includes("/") ? normalized.slice(0, normalized.lastIndexOf("/")) : normalized;
+    return parentDir ? `${parentDir}/subagent-sessions` : "subagent-sessions";
+  }
+  function createUnitySubagentSessionStore(options) {
+    const storeDir = String(options.storeDir || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const log = options.log;
+    const gateway = new FileSystemGateway({ allowedRoots: [storeDir] });
+    const activeLeases = /* @__PURE__ */ new Map();
+    const recordPathFor = (id) => {
+      if (!storeDir || !isSafeSessionId(id)) return null;
+      return gateway.join(storeDir, `${id}.json`);
+    };
+    const ensureDir = () => {
+      if (!storeDir) return false;
+      try {
+        if (!gateway.exists(storeDir)) {
+          gateway.mkdir(storeDir, { recursive: true });
+        }
+        return true;
+      } catch (error) {
+        log?.(`[subagent-store] failed to create store dir ${storeDir}: ${error instanceof Error ? error.message : String(error)}`);
+        return false;
+      }
+    };
+    return {
+      async acquire(id) {
+        if (!isSafeSessionId(id)) {
+          throw new Error(`Invalid subagent session id "${id}"`);
+        }
+        const prev = activeLeases.get(id);
+        let releaseFn;
+        const current2 = new Promise((resolve2) => {
+          releaseFn = resolve2;
+        });
+        const tail = (prev ?? Promise.resolve()).then(() => current2);
+        activeLeases.set(id, tail);
+        if (prev) {
+          await prev;
+        }
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          releaseFn();
+          if (activeLeases.get(id) === tail) {
+            activeLeases.delete(id);
+          }
+        };
+      },
+      load(id) {
+        const filePath = recordPathFor(id);
+        if (!filePath) return void 0;
+        const backupPath = `${filePath}.bak`;
+        const targetPath = gateway.exists(filePath) ? filePath : gateway.exists(backupPath) ? backupPath : null;
+        if (!targetPath) return void 0;
+        let raw;
+        try {
+          raw = gateway.readFile(targetPath, "utf-8");
+        } catch (error) {
+          throw new Error(
+            `Failed to read subagent session "${id}": ${error instanceof Error ? error.message : String(error)}`
+          );
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          log?.(`[subagent-store] ignoring corrupt JSON for session "${id}"`);
+          return void 0;
+        }
+        if (!isRecord20(parsed)) {
+          return void 0;
+        }
+        if (parsed.version !== SUBAGENT_SESSION_RECORD_VERSION) {
+          throw new Error(
+            `Subagent session "${id}" uses unsupported schema version ${String(parsed.version)} (expected ${SUBAGENT_SESSION_RECORD_VERSION}).`
+          );
+        }
+        if (typeof parsed.id !== "string" || parsed.id !== id || !Array.isArray(parsed.messages)) {
+          return void 0;
+        }
+        return parsed;
+      },
+      save(record2) {
+        const filePath = recordPathFor(record2.id);
+        if (!filePath || !ensureDir()) return false;
+        let serialized;
+        try {
+          serialized = JSON.stringify(record2);
+        } catch (error) {
+          log?.(`[subagent-store] failed to serialize session "${record2.id}": ${error instanceof Error ? error.message : String(error)}`);
+          return false;
+        }
+        if (utf8ByteLength4(serialized) > MAX_RECORD_BYTES) {
+          log?.(`[subagent-store] skipping oversized session "${record2.id}" (> ${MAX_RECORD_BYTES} bytes)`);
+          return false;
+        }
+        const backupPath = `${filePath}.bak`;
+        const tempPath = gateway.join(
+          storeDir,
+          `.${record2.id}.${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.tmp`
+        );
+        let movedOldToBackup = false;
+        try {
+          gateway.writeFile(tempPath, serialized, "utf-8");
+          if (gateway.exists(filePath)) {
+            if (gateway.exists(backupPath)) {
+              gateway.deleteFile(backupPath);
+            }
+            gateway.renameFile(filePath, backupPath);
+            movedOldToBackup = true;
+          }
+          gateway.renameFile(tempPath, filePath);
+          if (gateway.exists(backupPath)) {
+            try {
+              gateway.deleteFile(backupPath);
+            } catch {
+            }
+          }
+          return true;
+        } catch (error) {
+          if (movedOldToBackup && !gateway.exists(filePath) && gateway.exists(backupPath)) {
+            try {
+              gateway.renameFile(backupPath, filePath);
+            } catch {
+            }
+          }
+          try {
+            if (gateway.exists(filePath) && gateway.exists(tempPath)) {
+              gateway.deleteFile(tempPath);
+            }
+          } catch {
+          }
+          log?.(`[subagent-store] failed to save session "${record2.id}": ${error instanceof Error ? error.message : String(error)}`);
+          return false;
+        }
+      },
+      sweep(sweepOptions) {
+        if (!storeDir || !gateway.exists(storeDir)) return;
+        let names;
+        try {
+          names = gateway.readdir(storeDir);
+        } catch {
+          return;
+        }
+        const now = Date.now();
+        const entries = [];
+        for (const name of names) {
+          if (!name.endsWith(".json") || name.startsWith(".")) continue;
+          const filePath = gateway.join(storeDir, name);
+          let lastUsedAt = 0;
+          try {
+            const parsed = JSON.parse(gateway.readFile(filePath, "utf-8"));
+            if (typeof parsed.lastUsedAt === "number" && Number.isFinite(parsed.lastUsedAt)) {
+              lastUsedAt = parsed.lastUsedAt;
+            } else if (typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt)) {
+              lastUsedAt = parsed.createdAt;
+            }
+          } catch {
+            continue;
+          }
+          if (sweepOptions.maxAgeMs > 0 && lastUsedAt > 0 && now - lastUsedAt > sweepOptions.maxAgeMs) {
+            try {
+              gateway.deleteFile(filePath);
+            } catch {
+            }
+            continue;
+          }
+          entries.push({ filePath, lastUsedAt });
+        }
+        if (sweepOptions.maxRecords > 0 && entries.length > sweepOptions.maxRecords) {
+          entries.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+          for (const excess of entries.slice(sweepOptions.maxRecords)) {
+            try {
+              gateway.deleteFile(excess.filePath);
+            } catch {
+            }
+          }
+        }
+      }
+    };
   }
 
   // src/unity-web-tools.ts
@@ -60785,6 +61826,16 @@ ${initialAgentsFile}`
     fetch: unityFetch,
     resolveToolModel: toolModelRuntime.resolvePreferred
   });
+  function getSubagentModelOptions() {
+    const apiKey = getActiveApiKey();
+    return {
+      runtimeCredential: _provider && _modelId && apiKey ? { provider: _provider, modelId: _modelId, apiKey } : null
+    };
+  }
+  var subagentSessionStore = createUnitySubagentSessionStore({
+    storeDir: resolveUnitySubagentSessionsDir(getSessionsDir(projectRoot)),
+    log: (message) => sessionTrace.noteRuntimeEvent("subagent_store", { message })
+  });
   var subagentTool = createUnitySubagentTool({
     projectRoot,
     getActiveModel,
@@ -60792,8 +61843,13 @@ ${initialAgentsFile}`
     getSkills: () => getAvailableSkills(projectRoot),
     getRuntimeTools: () => getCurrentAgentSurface().tools,
     getParentTools: () => getCurrentAgentSurface().tools,
+    resolveModelClass: (modelClass) => resolveUnityModelClass(bridge, modelClass, getSubagentModelOptions()),
+    resolveModelClassCandidates: (modelClass) => resolveUnityModelClassCandidates(bridge, modelClass, getSubagentModelOptions()),
+    resolveModelRef: (modelRef) => resolveUnityModelRef(bridge, modelRef, getSubagentModelOptions()),
+    sessionStore: subagentSessionStore,
     trace: sessionTrace
   });
+  var searchContextTool = createSearchContextTool(() => agentSessionController.ancestryReader);
   function getCurrentAgentSurface() {
     return createUnityAgentSurface({
       projectRoot,
@@ -60805,6 +61861,7 @@ ${initialAgentsFile}`
       webSearchTool,
       webFetchTool,
       subagentTool,
+      searchContextTool,
       understandFile,
       getPolicyContext: getUnityPolicyContext,
       permissionProvider: unityPermissionProvider
@@ -60873,6 +61930,9 @@ ${initialAgentsFile}`
     saveCurrentSession: async () => {
       await persistCurrentSession();
     },
+    getResidentSession: () => getResidentSessionHandle(projectRoot, _currentSession.id),
+    commitCompactionCheckpoint: (messages, input) => commitResidentCompactionCheckpoint(projectRoot, _currentSession.id, messages, input),
+    popResidentLastMessage: (expectedLengthBeforePop) => popResidentLastMessage(projectRoot, _currentSession.id, expectedLengthBeforePop),
     getApiKey: () => getActiveApiKey(),
     enableDefaultRecovery: true
   });
@@ -61005,49 +62065,15 @@ ${initialAgentsFile}`
   function runDebugLocalStream2(commandText, promptText) {
     return runDebugLocalStream(debugStreamHost, commandText, promptText);
   }
-  var lastSessionSyncState = emptyIncrementalSyncState();
-  function emitSessionSync(record2, options) {
-    const sourceRecord = record2 || _currentSession;
-    const stateMessages = Array.isArray(sourceRecord?.messages) ? sourceRecord.messages : agent.state.messages || [];
-    const timelineItems = buildRuntimeTimelineItems(
-      sourceRecord.id,
-      stateMessages,
-      sourceRecord.createdAt,
-      sourceRecord.id === _currentSession?.id ? runtimeChat.activeClientTurnId : void 0
-    );
-    const todoState = Array.isArray(sourceRecord.todoState) ? sourceRecord.todoState : todoTool.getState();
-    const plan = options?.full ? { kind: "full", reason: "explicit-full" } : planSessionSyncFrame(stateMessages, sourceRecord.id, lastSessionSyncState);
-    if (plan.kind === "incremental") {
-      lastSessionSyncState = { sessionId: sourceRecord.id, sentMessages: stateMessages.slice() };
-      bridge.sendToUnity("session_sync", {
-        schemaVersion: 2,
-        id: sourceRecord.id,
-        title: sourceRecord.title,
-        createdAt: sourceRecord.createdAt,
-        updatedAt: sourceRecord.updatedAt,
-        messageCount: stateMessages.length,
-        baseMessageCount: plan.baseMessageCount,
-        messages: buildSessionSyncMessagesCached(plan.suffix),
-        timelineItems,
-        todoState
-      });
-      return;
-    }
-    lastSessionSyncState = { sessionId: sourceRecord.id, sentMessages: stateMessages.slice() };
-    const messages = buildSessionSyncMessagesCached(stateMessages);
-    bridge.sendToUnity("session_sync", {
-      schemaVersion: 2,
-      id: sourceRecord.id,
-      title: sourceRecord.title,
-      createdAt: sourceRecord.createdAt,
-      updatedAt: sourceRecord.updatedAt,
-      messageCount: messages.length,
-      messages,
-      timelineItems,
-      todoState,
-      ...options?.full ? { full: true } : {}
-    });
-  }
+  var emitSessionSync = createUnitySessionSyncEmitter({
+    getCurrentSession: () => _currentSession,
+    getAgentMessages: () => agent.state.messages || [],
+    getActiveClientTurnId: () => runtimeChat.activeClientTurnId,
+    getTodoState: () => todoTool.getState(),
+    buildTimelineItems: buildRuntimeTimelineItems,
+    buildSyncMessages: buildSessionSyncMessagesCached,
+    send: (eventName, payload) => bridge.sendToUnity(eventName, payload)
+  });
   function emitSkillsList() {
     const skills = getAvailableSkills(projectRoot).map((skill) => ({
       name: skill.name,
@@ -61115,10 +62141,25 @@ ${initialAgentsFile}`
     projectRoot,
     todoTool,
     applyModelSelection,
+    applyThinkingLevel: (level) => {
+      agent.setThinkingLevel(level);
+      bridge.sendToUnity("config_applied", {
+        provider: _provider,
+        model: _modelId,
+        modelId: _modelId,
+        baseUrl: _baseUrlOverride,
+        apiProtocol: _apiProtocolOverride || "auto",
+        thinkingLevel: level,
+        verboseLogs: _verboseLogs
+      });
+    },
     buildCurrentAgentSurface: getCurrentAgentSurface,
     emitLocalAssistantMessage,
+    emitSessionSync: (options) => emitSessionSync(void 0, options),
     emitSkillsList,
     forkFromRecord,
+    getActiveApiKey,
+    getActiveModel,
     getCurrentSession: () => _currentSession,
     getModelId: () => _modelId,
     getModelSelectionWarning,
