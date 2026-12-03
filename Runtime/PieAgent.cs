@@ -30,6 +30,48 @@ namespace Pie
         public Action<string, string, Action<bool, string>> ExecuteAsync;
     }
 
+    [Serializable]
+    public sealed class PieAgentUsage
+    {
+        public int input;
+        public int output;
+        public int cacheRead;
+        public int cacheWrite;
+        public int totalTokens;
+        public double cost;
+
+        public PieAgentUsage Clone()
+        {
+            return new PieAgentUsage
+            {
+                input = input,
+                output = output,
+                cacheRead = cacheRead,
+                cacheWrite = cacheWrite,
+                totalTokens = totalTokens,
+                cost = cost,
+            };
+        }
+    }
+
+    [Serializable]
+    public sealed class PieAgentImageAttachment
+    {
+        public string DataBase64 = "";
+        public string MimeType = "image/png";
+
+        public static PieAgentImageAttachment FromBytes(byte[] bytes, string mimeType = "image/png")
+        {
+            if (bytes == null || bytes.Length == 0)
+                throw new ArgumentException("Image bytes must be non-empty.", nameof(bytes));
+            return new PieAgentImageAttachment
+            {
+                DataBase64 = Convert.ToBase64String(bytes),
+                MimeType = string.IsNullOrWhiteSpace(mimeType) ? "image/png" : mimeType.Trim(),
+            };
+        }
+    }
+
     public sealed class PieAgentOptions
     {
         public string AgentId;
@@ -43,6 +85,8 @@ namespace Pie
         public string SteeringMode = "all";
         public string FollowUpMode = "one-at-a-time";
         public int MaxMessages = 0;
+        public int MaxRetries = 2;
+        public bool AutoCompact = false;
         public List<PieAgentToolDefinition> Tools = new List<PieAgentToolDefinition>();
     }
 
@@ -66,6 +110,9 @@ namespace Pie
         public string AssistantText;
         public string ErrorMessage;
         public int MessageCount;
+        public PieAgentUsage Usage = new PieAgentUsage();
+        public int DurationMs;
+        public int RetriesAttempted;
     }
 
     public sealed class PieAgentStateSnapshot
@@ -79,6 +126,10 @@ namespace Pie
         public bool Configured;
         public string LastError;
         public int Generation;
+        public int MaxRetries;
+        public bool AutoCompact;
+        public int TurnCount;
+        public PieAgentUsage TotalUsage = new PieAgentUsage();
         public string[] ToolNames = new string[0];
     }
 
@@ -207,7 +258,16 @@ namespace Pie
 
         public bool Send(string text, string turnId = null, PieAgentSendMode mode = PieAgentSendMode.Prompt)
         {
-            return SendWithModeString(text, turnId, ToWireMode(mode));
+            return SendWithModeString(text, null, turnId, ToWireMode(mode));
+        }
+
+        public bool Send(
+            string text,
+            IEnumerable<PieAgentImageAttachment> images,
+            string turnId = null,
+            PieAgentSendMode mode = PieAgentSendMode.Prompt)
+        {
+            return SendWithModeString(text, images, turnId, ToWireMode(mode));
         }
 
         public bool Steer(string text, string turnId = null)
@@ -228,10 +288,10 @@ namespace Pie
         /// <summary>PuerTS-friendly overload accepting mode as a string ("prompt" | "steer" | "follow_up" | "interrupt_and_send").</summary>
         public bool SendJson(string text, string mode = "prompt", string turnId = null)
         {
-            return SendWithModeString(text, turnId, string.IsNullOrWhiteSpace(mode) ? "prompt" : mode.Trim());
+            return SendWithModeString(text, null, turnId, string.IsNullOrWhiteSpace(mode) ? "prompt" : mode.Trim());
         }
 
-        private bool SendWithModeString(string text, string turnId, string mode)
+        private bool SendWithModeString(string text, IEnumerable<PieAgentImageAttachment> images, string turnId, string mode)
         {
             if (!EnsureUsable()) return false;
             var sb = new StringBuilder(256);
@@ -240,6 +300,21 @@ namespace Pie
             sb.Append(",\"mode\":").Append(Quote(mode));
             if (!string.IsNullOrWhiteSpace(turnId))
                 sb.Append(",\"turnId\":").Append(Quote(turnId.Trim()));
+            if (images != null)
+            {
+                sb.Append(",\"images\":[");
+                var firstImg = true;
+                foreach (var img in images)
+                {
+                    if (img == null) continue;
+                    if (!firstImg) sb.Append(',');
+                    firstImg = false;
+                    sb.Append("{\"data\":").Append(Quote(img.DataBase64 ?? ""));
+                    sb.Append(",\"mimeType\":").Append(Quote(string.IsNullOrWhiteSpace(img.MimeType) ? "image/png" : img.MimeType.Trim()));
+                    sb.Append('}');
+                }
+                sb.Append(']');
+            }
             sb.Append('}');
 
             var response = InvokeAndParse<BasicResponsePayload>("send", sb.ToString());
@@ -319,6 +394,56 @@ namespace Pie
             if (!EnsureUsable()) return false;
             var json = "{\"agentId\":" + Quote(AgentId) + ",\"maxMessages\":" + Math.Max(0, maxMessages) + "}";
             return ApplyConfigPatch(json);
+        }
+
+        public bool SetRetryPolicy(int maxRetries)
+        {
+            if (!EnsureUsable()) return false;
+            var json = "{\"agentId\":" + Quote(AgentId) + ",\"maxRetries\":" + Math.Max(0, maxRetries) + "}";
+            return ApplyConfigPatch(json);
+        }
+
+        public bool SetAutoCompact(bool enabled)
+        {
+            if (!EnsureUsable()) return false;
+            var json = "{\"agentId\":" + Quote(AgentId) + ",\"autoCompact\":" + (enabled ? "true" : "false") + "}";
+            return ApplyConfigPatch(json);
+        }
+
+        /// <summary>Export the agent's message history as a JSON array string suitable for save-game persistence.</summary>
+        public string ExportMessagesJson()
+        {
+            if (!EnsureUsable()) return null;
+            var json = "{\"agentId\":" + Quote(AgentId) + "}";
+            var response = InvokeAndParse<ExportMessagesResponsePayload>("export_messages", json);
+            if (response == null || !response.ok)
+            {
+                LastError = response != null && !string.IsNullOrEmpty(response.error) ? response.error : "export_messages failed.";
+                return null;
+            }
+            LastError = "";
+            return response.messagesJson ?? "[]";
+        }
+
+        /// <summary>Restore a previously exported JSON message history into this agent.</summary>
+        public bool ImportMessagesJson(string messagesJson, bool force = false)
+        {
+            if (!EnsureUsable()) return false;
+            var sb = new StringBuilder(256 + (messagesJson?.Length ?? 0));
+            sb.Append("{\"agentId\":").Append(Quote(AgentId));
+            sb.Append(",\"messagesJson\":").Append(Quote(messagesJson ?? "[]"));
+            sb.Append(",\"force\":").Append(force ? "true" : "false");
+            sb.Append('}');
+            var response = InvokeAndParse<BasicResponsePayload>("import_messages", sb.ToString());
+            if (response == null || !response.ok)
+            {
+                LastError = response != null && !string.IsNullOrEmpty(response.error) ? response.error : "import_messages failed.";
+                return false;
+            }
+            LastError = "";
+            IsStreaming = false;
+            CancelAllPendingHostTools();
+            return true;
         }
 
         public bool SetTools(IEnumerable<PieAgentToolDefinition> tools)
@@ -419,6 +544,10 @@ namespace Pie
                 Configured = Configured,
                 LastError = LastError,
                 Generation = Generation,
+                MaxRetries = response.maxRetries,
+                AutoCompact = response.autoCompact,
+                TurnCount = response.turnCount,
+                TotalUsage = response.totalUsage != null ? response.totalUsage.Clone() : new PieAgentUsage(),
                 ToolNames = response.toolNames ?? new string[0],
             };
         }
@@ -659,6 +788,9 @@ namespace Pie
                         AssistantText = ev.assistantText ?? "",
                         ErrorMessage = ev.error ?? "",
                         MessageCount = ev.messageCount,
+                        Usage = ev.usage != null ? ev.usage.Clone() : new PieAgentUsage(),
+                        DurationMs = ev.durationMs,
+                        RetriesAttempted = ev.retriesAttempted,
                     });
                     break;
             }
@@ -782,6 +914,8 @@ namespace Pie
             if (!string.IsNullOrWhiteSpace(opts.SteeringMode)) Field("steeringMode", Quote(opts.SteeringMode.Trim()));
             if (!string.IsNullOrWhiteSpace(opts.FollowUpMode)) Field("followUpMode", Quote(opts.FollowUpMode.Trim()));
             if (opts.MaxMessages > 0) Field("maxMessages", opts.MaxMessages.ToString());
+            Field("maxRetries", Math.Max(0, opts.MaxRetries).ToString());
+            if (opts.AutoCompact) Field("autoCompact", "true");
 
             if (!first) sb.Append(',');
             sb.Append("\"tools\":");
@@ -866,6 +1000,14 @@ namespace Pie
         }
 
         [Serializable]
+        private sealed class ExportMessagesResponsePayload : BasicResponsePayload
+        {
+            public string agentId;
+            public int messageCount;
+            public string messagesJson;
+        }
+
+        [Serializable]
         private sealed class StateResponsePayload : BasicResponsePayload
         {
             public string agentId;
@@ -877,6 +1019,10 @@ namespace Pie
             public bool configured;
             public string lastError;
             public int generation;
+            public int maxRetries;
+            public bool autoCompact;
+            public int turnCount;
+            public PieAgentUsage totalUsage;
             public string[] toolNames;
         }
 
@@ -899,6 +1045,9 @@ namespace Pie
             public string resultText;
             public bool isError;
             public int messageCount;
+            public PieAgentUsage usage;
+            public int durationMs;
+            public int retriesAttempted;
         }
 
         [Serializable]

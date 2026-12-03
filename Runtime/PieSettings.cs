@@ -2121,7 +2121,7 @@ namespace Pie
     // Merged from Runtime/UnityCapabilities/PieUnityCapabilitiesConstants.cs
     public static class PieUnityCapabilitiesConstants
         {
-            public const string Version = "0.1.61";
+            public const string Version = "0.1.62";
             public const string ManifestSchemaVersion = "2";
             public const string SkillProtocolVersion = "pie-unity-rpc/2";
             public const int DefaultPort = 8091;
@@ -2419,6 +2419,7 @@ namespace Pie
         {
             public string action = "";
             public string summary = "";
+            public bool deferred;
             public PieUnityRef target;
             public PieUnityRef[] createdRefs;
         }
@@ -3868,6 +3869,7 @@ namespace Pie
                     summary = deferred
                     ? "Scheduled deferred destroy for scene object " + targetRef.name + " (takes effect on the next advancing Play frame)."
                     : "Destroyed scene object " + targetRef.name + ".",
+                    deferred = deferred,
                     target = targetRef,
                     createdRefs = new PieUnityRef[0],
                 };

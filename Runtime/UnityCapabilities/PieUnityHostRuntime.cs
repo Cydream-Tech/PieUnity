@@ -289,6 +289,7 @@ namespace Pie
                 summary = deferred
                     ? "Scheduled deferred destroy for scene object " + targetRef.name + " (takes effect on the next advancing Play frame)."
                     : "Destroyed scene object " + targetRef.name + ".",
+                deferred = deferred,
                 target = targetRef,
                 createdRefs = new PieUnityRef[0],
             };

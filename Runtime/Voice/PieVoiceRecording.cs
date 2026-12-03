@@ -42,6 +42,7 @@ namespace Pie
         private int _streamedFrameCursor;
         private string _lastPartialText = "";
         private bool _listeningPaused;
+        private PieVoiceDebugDump _debugDump;
 
         public bool IsRecording
         {
@@ -103,6 +104,7 @@ namespace Pie
             if (_listeningPaused == paused)
                 return;
             _listeningPaused = paused;
+            _debugDump?.RecordPauseChanged(paused, PieVoiceDebugDump.TryReadOverflowFrames(_captureSession));
             if (paused)
             {
                 _lastPartialText = "";
@@ -216,6 +218,13 @@ namespace Pie
                         return;
                     }
                     _state = RecordingState.Recording;
+                    _debugDump = PieVoiceDebugDump.TryCreate(
+                        _request.ContinuousMode,
+                        captureProvider.Id,
+                        _deviceName,
+                        _captureSampleRate,
+                        _captureChannels,
+                        _streamingTranscriber?.Id ?? "");
                     PieVoiceRuntimePump.Track(this);
                     PieDiagnostics.Verbose($"[PieVoice] native capture started via {captureProvider.Id}: device='{_deviceName}' rate={_captureSampleRate}Hz ch={_captureChannels}");
                     return;
@@ -274,6 +283,13 @@ namespace Pie
                 return;
             }
             _state = RecordingState.Recording;
+            _debugDump = PieVoiceDebugDump.TryCreate(
+                _request.ContinuousMode,
+                "unity:microphone",
+                _deviceName,
+                _clip.frequency,
+                Math.Max(1, _clip.channels),
+                _streamingTranscriber?.Id ?? "");
             PieVoiceRuntimePump.Track(this);
         }
 
@@ -330,6 +346,9 @@ namespace Pie
             frameCount = Mathf.Clamp(frameCount, 0, clip.samples);
             var durationSeconds = clip.frequency > 0 ? frameCount / (float)clip.frequency : elapsedSeconds;
 
+            var samples = PieVoiceRecorder.ExtractSamples(clip, frameCount);
+            _debugDump?.RecordPttAudio(samples, clip.channels, clip.frequency, durationSeconds, -1);
+
             if (durationSeconds < Mathf.Max(0.0f, _request.MinRecordingSeconds))
             {
                 CancelAndDisposeStreamingSession();
@@ -337,7 +356,6 @@ namespace Pie
                 return;
             }
 
-            var samples = PieVoiceRecorder.ExtractSamples(clip, frameCount);
             if (samples.Length == 0)
             {
                 CancelAndDisposeStreamingSession();
@@ -345,7 +363,9 @@ namespace Pie
                 return;
             }
 
-            if (_request.EnableSilenceGate && PieVoiceRecorder.IsSilent(samples, _request.SilenceRmsThreshold))
+            if (_request.EnableSilenceGate
+                && !HasStreamingPartialText()
+                && PieVoiceRecorder.IsSilent(samples, clip.frequency, clip.channels, _request.SilenceRmsThreshold))
             {
                 CancelAndDisposeStreamingSession();
                 Complete(PieVoiceResult.Failure(PieVoiceErrorCode.SilentAudio, "Recording is silent.", durationSeconds));
@@ -376,6 +396,23 @@ namespace Pie
                 Complete);
         }
 
+        private bool HasStreamingPartialText()
+        {
+            if (!string.IsNullOrWhiteSpace(_lastPartialText))
+                return true;
+            var session = _streamingSession;
+            if (session == null)
+                return false;
+            try
+            {
+                return !string.IsNullOrWhiteSpace(session.PollPartialText());
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private void TryStartStreamingSession()
         {
             var local = PieVoice.ResolveLocalTranscriber(_request);
@@ -402,6 +439,7 @@ namespace Pie
             var capture = _captureSession;
             try { capture?.Stop(); } catch { /* ignore */ }
             DrainCaptureSessionOnMainThread(discard: _listeningPaused);
+            var overflowFrames = PieVoiceDebugDump.TryReadOverflowFrames(capture);
             StopAndDisposeCaptureSession();
 
             var channels = Math.Max(1, _captureChannels);
@@ -413,6 +451,8 @@ namespace Pie
             var durationSeconds = sampleRate > 0 && totalFrames > 0
                 ? totalFrames / (float)sampleRate
                 : elapsedSeconds;
+
+            _debugDump?.RecordPttAudio(samples, channels, sampleRate, durationSeconds, overflowFrames);
 
             if (durationSeconds < Mathf.Max(0.0f, _request.MinRecordingSeconds))
             {
@@ -428,7 +468,9 @@ namespace Pie
                 return;
             }
 
-            if (_request.EnableSilenceGate && PieVoiceRecorder.IsSilent(samples, _request.SilenceRmsThreshold))
+            if (_request.EnableSilenceGate
+                && !HasStreamingPartialText()
+                && PieVoiceRecorder.IsSilent(samples, sampleRate, channels, _request.SilenceRmsThreshold))
             {
                 CancelAndDisposeStreamingSession();
                 Complete(PieVoiceResult.Failure(PieVoiceErrorCode.SilentAudio, "Recording is silent.", durationSeconds));
@@ -487,6 +529,9 @@ namespace Pie
 
                 if (read <= 0)
                     break;
+
+                if (_debugDump != null)
+                    _debugDump.RecordChunk(_captureScratch, 0, read, discard, PieVoiceDebugDump.TryReadOverflowFrames(capture));
 
                 if (discard)
                     continue;
@@ -565,6 +610,7 @@ namespace Pie
                             Array.Copy(headBuf, 0, chunk, tailFrames * channels, headBuf.Length);
                         }
                         _streamedFrameCursor = pos;
+                        _debugDump?.RecordChunk(chunk, 0, chunk.Length, false, -1);
                         session.PushSamples(chunk, _clip.frequency, channels);
                     }
                 }
@@ -576,6 +622,7 @@ namespace Pie
                         var chunk = new float[deltaFrames * channels];
                         _clip.GetData(chunk, _streamedFrameCursor);
                         _streamedFrameCursor = pos;
+                        _debugDump?.RecordChunk(chunk, 0, chunk.Length, false, -1);
                         session.PushSamples(chunk, _clip.frequency, channels);
                     }
                 }
@@ -600,6 +647,7 @@ namespace Pie
                     while (session.TryDequeueUtterance(out var utterance))
                     {
                         _lastPartialText = "";
+                        _debugDump?.RecordContinuousUtterance(utterance, PieVoiceDebugDump.TryReadOverflowFrames(_captureSession));
                         var onUtterance = _request.OnUtterance;
                         if (onUtterance != null && utterance != null)
                         {
@@ -613,6 +661,7 @@ namespace Pie
                 if (!string.IsNullOrEmpty(partial) && !string.Equals(partial, _lastPartialText, StringComparison.Ordinal))
                 {
                     _lastPartialText = partial;
+                    _debugDump?.RecordPartial(partial);
                     var cb = _request.OnPartialText;
                     if (cb != null)
                     {
@@ -771,6 +820,14 @@ namespace Pie
                 return;
 
             PieDiagnostics.Verbose($"[PieVoice] complete ok={result?.Ok} err={result?.ErrorCode} backend={result?.BackendUsed} ms={result?.LatencyMs} msg={result?.ErrorMessage}");
+
+            var overflowFrames = PieVoiceDebugDump.TryReadOverflowFrames(_captureSession);
+            var dump = Interlocked.Exchange(ref _debugDump, null);
+            if (dump != null)
+            {
+                dump.RecordComplete(result, overflowFrames);
+                dump.Dispose();
+            }
 
             PieVoiceRuntimePump.Untrack(this);
             StopAndDisposeCaptureSession();

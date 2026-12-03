@@ -259,6 +259,7 @@ namespace Pie
     {
         public string action = "";
         public string summary = "";
+        public bool deferred;
         public PieUnityRef target;
         public PieUnityRef[] createdRefs;
     }
