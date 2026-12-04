@@ -22,14 +22,24 @@ namespace Pie.Editor
                     HandleCanonicalTimelineItem(json);
                     break;
                 case "message_update":
+                    NoteStreamActivity();
                     HandleMessageUpdate(json);
                     ScheduleStreamingRepaint();
                     return;
-                case "thinking_event":  HandleThinkingEvent(json); break;
+                case "thinking_event":
+                    NoteStreamActivity();
+                    HandleThinkingEvent(json);
+                    break;
                 case "message_metrics": HandleMessageMetrics(json); break;
                 case "state_event":     HandleStateEvent(json);    break;
-                case "tool_start":      HandleToolStart(json);     break;
-                case "tool_end":        HandleToolEnd(json);       break;
+                case "tool_start":
+                    NoteStreamActivity();
+                    HandleToolStart(json);
+                    break;
+                case "tool_end":
+                    NoteStreamActivity();
+                    HandleToolEnd(json);
+                    break;
                 case "turn_end":        HandleTurnEnd(json);        break;
                 case "session_sync":
                     HandleSessionSync(json);
@@ -53,6 +63,9 @@ namespace Pie.Editor
                     RetirePresentation(_activePresentationItemId);
                     RemoveUnboundAssistantPlaceholder();
                     _isStreaming = false;
+                    _sawStreamOutputThisTurn = false;
+                    _streamStartedAt = 0;
+                    _lastStreamActivityAt = 0;
                     _statusText = "Idle";
                     TryDequeueNextMessage();
                     break;
@@ -182,6 +195,7 @@ namespace Pie.Editor
                     return;
                 }
                 if (!applied.accepted || applied.item == null) return;
+                NoteStreamActivity();
                 var item = applied.item;
                 var bubble = GetPresentationBubble(item.itemId);
                 if (!applied.terminal) _activePresentationItemId = item.itemId;
@@ -204,6 +218,7 @@ namespace Pie.Editor
                 var item = JsonUtility.FromJson<PieTimelineItem>(json ?? "{}");
                 if (item == null || item.kind != "assistant" || item.status == "running"
                     || string.IsNullOrEmpty(item.itemId) || _presentationJournal.IsTerminal(item.itemId)) return;
+                NoteStreamActivity();
                 var bubble = GetPresentationBubble(item.itemId);
                 var finalText = item.text ?? "";
                 var needsRepair = _presentationJournal.NeedsTerminalText(item.itemId, finalText, item.isTruncated);
@@ -796,6 +811,9 @@ namespace Pie.Editor
         private void HandleError(string json)
         {
             _isStreaming = false;
+            _sawStreamOutputThisTurn = false;
+            _streamStartedAt = 0;
+            _lastStreamActivityAt = 0;
             _statusText = "Error";
             var msg = ExtractJsonString(json, "message") ?? json;
             PieDiagnostics.Warning($"[PieChatWindow] HandleError: {msg.Substring(0, System.Math.Min(80, msg.Length))}");

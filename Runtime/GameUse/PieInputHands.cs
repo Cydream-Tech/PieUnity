@@ -58,7 +58,15 @@ namespace Pie.GameUse
         // when no more Dynamic updates arrive before the driver is disabled.
         private static Keyboard _legacyDownKeyboard;
         private static Mouse _legacyDownMouse;
+        private static bool _legacyDeprecationLogged;
         private static bool Finite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+
+        private static void WarnLegacyUnownedOnce(string method)
+        {
+            if (_session != null || _legacyDeprecationLogged) return;
+            _legacyDeprecationLogged = true;
+            Debug.LogWarning($"[Pie.GameUse] PieInputHands.{method} called without an owned input lease (deprecated compatibility path). Prefer BeginOwnedInput/EndOwnedInput via ctx.gameUse.playWithHarness and explicit key bindings.");
+        }
 
         internal static bool HasOwnedInput => _session != null && !_acquiring && !_releasing && _cleanupError == null;
         private static string Disabled() => Json(false, "GameUse disabled");
@@ -192,14 +200,14 @@ namespace Pie.GameUse
             return Json(true, null);
         }
 
-        /// <summary>Declare an episode in progress for the next N frames:
-        /// re-assert synthesized state every frame so interleaved human
-        /// input cannot erase our down-edges. Call again to extend.</summary>
+        /// <summary>Deprecated unowned episode guard. Prefer BeginOwnedInput/EndOwnedInput via ctx.gameUse.playWithHarness.</summary>
+        [Obsolete("Use BeginOwnedInput/EndOwnedInput via ctx.gameUse.playWithHarness instead of unowned SetEpisodeActive.", false)]
         [UnityEngine.Scripting.Preserve]
         public static string SetEpisodeActive(int frames)
         {
             if (_session != null || _cleanupError != null) return Json(false, "owned input active");
             if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            WarnLegacyUnownedOnce(nameof(SetEpisodeActive));
             if (frames > 0) EnsureDriver();
             var n = frames <= 0 ? 0 : frames > 100000 ? 100000 : frames;
             _activeEpisodeFrames = n;
@@ -207,12 +215,14 @@ namespace Pie.GameUse
             return $"{{\"ok\":true,\"episodeFrames\":{n}}}";
         }
 
-        /// <summary>Lease input ownership in real seconds, independent of FPS/timeScale.</summary>
+        /// <summary>Deprecated unowned episode lease. Prefer BeginOwnedInput/EndOwnedInput via ctx.gameUse.playWithHarness.</summary>
+        [Obsolete("Use BeginOwnedInput/EndOwnedInput via ctx.gameUse.playWithHarness instead of unowned SetEpisodeSeconds.", false)]
         [UnityEngine.Scripting.Preserve]
         public static string SetEpisodeSeconds(float seconds)
         {
             if (_session != null || _cleanupError != null) return Json(false, "owned input active");
             if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            WarnLegacyUnownedOnce(nameof(SetEpisodeSeconds));
             if (seconds > 0 && Finite(seconds)) EnsureDriver();
             _activeEpisodeFrames = 0;
             _episodeDeadline = seconds > 0 && !float.IsInfinity(seconds)
@@ -276,13 +286,15 @@ string keyName)
             return Json(true, null);
         }
 
-        /// <summary>A 2D axis (e.g. movement): x right, y up, each -1..1.</summary>
+        /// <summary>Deprecated WASD-mapped 2D axis shortcut. Prefer explicit Hold/Release with game-specific key bindings inside an owned lease.</summary>
+        [Obsolete("SetAxis assumes hardcoded WASD bindings; prefer explicit Hold/Release with game-specific bindings inside BeginOwnedInput.", false)]
         [UnityEngine.Scripting.Preserve]
         public static string SetAxis(float x, float y)
         {
             if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
             if (!Finite(x) || !Finite(y)) return Json(false, "non-finite axis");
             if (!_driver && x == 0 && y == 0) return Json(true, null);
+            WarnLegacyUnownedOnce(nameof(SetAxis));
             EnsureDriver();
             _queuedAxis = new Vector2(Mathf.Clamp(x, -1f, 1f), Mathf.Clamp(y, -1f, 1f));
             _axisQueued = true;

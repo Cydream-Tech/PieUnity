@@ -20362,6 +20362,88 @@ ${compactSummary}`;
     }).filter(Boolean).join("\n");
   }
 
+  // ../../packages/agent-framework/src/session/durable-file.ts
+  function durableFilePaths(filePath) {
+    return {
+      main: filePath,
+      backup: `${filePath}.bak`,
+      previous: `${filePath}.prev`
+    };
+  }
+  function tempPathFor(filePath, operation) {
+    return `${filePath}.${operation}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+  }
+  function writeDurableFileSync(gateway, filePath, content, validate) {
+    const paths = durableFilePaths(filePath);
+    const isValid = validate ?? ((candidate) => candidate.trim().length > 0);
+    if (gateway.exists(paths.backup)) {
+      try {
+        const backupContent = gateway.readFile(paths.backup, "utf-8");
+        if (isValid(backupContent)) {
+          gateway.copyFile(paths.backup, paths.previous);
+        }
+      } catch {
+      }
+    }
+    replaceFileSync(gateway, paths.backup, content);
+    replaceFileSync(gateway, paths.main, content);
+  }
+  function replaceFileSync(gateway, filePath, content) {
+    const tempPath = tempPathFor(filePath, "durable-sync");
+    gateway.writeFile(tempPath, content, "utf-8");
+    try {
+      try {
+        gateway.renameFile(tempPath, filePath);
+      } catch {
+        gateway.copyFile(tempPath, filePath);
+        try {
+          gateway.deleteFile(tempPath);
+        } catch {
+        }
+      }
+    } catch (error) {
+      try {
+        gateway.deleteFile(tempPath);
+      } catch {
+      }
+      throw error;
+    }
+  }
+  function readDurableFileSync(gateway, filePath, parse5) {
+    const paths = durableFilePaths(filePath);
+    for (const [role, path3] of [
+      ["main", paths.main],
+      ["backup", paths.backup],
+      ["previous", paths.previous]
+    ]) {
+      try {
+        if (!gateway.exists(path3)) continue;
+        const content = gateway.readFile(path3, "utf-8");
+        const data2 = parse5(content);
+        if (data2 !== null && data2 !== void 0) {
+          return { data: data2, source: role };
+        }
+      } catch {
+      }
+    }
+    return null;
+  }
+
+  // ../../packages/agent-framework/src/session/byte-length.ts
+  function utf8ByteLength(text) {
+    let bytes = 0;
+    for (let i2 = 0; i2 < text.length; i2++) {
+      const code = text.charCodeAt(i2);
+      if (code < 128) bytes += 1;
+      else if (code < 2048) bytes += 2;
+      else if (code >= 55296 && code <= 56319 && i2 + 1 < text.length && text.charCodeAt(i2 + 1) >= 56320 && text.charCodeAt(i2 + 1) <= 57343) {
+        bytes += 4;
+        i2 += 1;
+      } else bytes += 3;
+    }
+    return bytes;
+  }
+
   // ../../packages/agent-framework/src/session/remote-failure.ts
   var QUOTA_EXHAUSTED_PATTERN = /insufficient[_ ]quota|plan[_ ]quota[_ ](?:exhausted|exceeded|depleted)|fresh plan quota.*required|credit[_ ]protection|credit protection|credits are disabled|exceeded[_ ]current[_ ]quota|exceeded your current quota|billing[_ ]hard[_ ]limit|insufficient[_ ]balance|credit balance is too low|\barrearage\b|余额不足|\b(?:account|monthly|billing|plan) quota (?:has been |is )?(?:exhausted|exceeded|depleted)/i;
   function isDefaultQuotaExhaustedError(errorMessage) {
@@ -20395,6 +20477,270 @@ ${compactSummary}`;
     const maximumWait = Math.min(maxDelayMs ?? 6e4, 2147483647);
     if (retryAfterMs > maximumWait) return void 0;
     return Math.max(maxDelayMs === void 0 ? backoffMs : Math.min(backoffMs, maxDelayMs), retryAfterMs);
+  }
+
+  // ../../packages/agent-framework/src/session/compaction-helpers.ts
+  var APPROX_BYTES_PER_TOKEN = 4;
+  var IMAGE_MEDIA_BYTES_ESTIMATE = 7373;
+  var AUDIO_MEDIA_BYTES_ESTIMATE = 6800;
+  var VIDEO_MEDIA_BYTES_ESTIMATE = 16e3;
+  function createFileOps() {
+    return {
+      read: /* @__PURE__ */ new Set(),
+      written: /* @__PURE__ */ new Set(),
+      edited: /* @__PURE__ */ new Set()
+    };
+  }
+  function extractFileOpsFromMessage(message, fileOps) {
+    if (message.role !== "assistant") {
+      return;
+    }
+    for (const block of message.content) {
+      if (block.type !== "toolCall") {
+        continue;
+      }
+      const args = block.arguments;
+      const path3 = typeof args?.path === "string" ? args.path : void 0;
+      if (!path3) {
+        continue;
+      }
+      switch (block.name) {
+        case "read_file":
+        case "read":
+          fileOps.read.add(path3);
+          break;
+        case "write_file":
+        case "write":
+          fileOps.written.add(path3);
+          break;
+        case "edit_file":
+        case "edit":
+          fileOps.edited.add(path3);
+          break;
+      }
+    }
+  }
+  function computeFileLists(fileOps) {
+    const modified = /* @__PURE__ */ new Set([...fileOps.written, ...fileOps.edited]);
+    const readFiles = [...fileOps.read].filter((file) => !modified.has(file)).sort();
+    return {
+      readFiles,
+      modifiedFiles: [...modified].sort()
+    };
+  }
+  function formatFileOperations(readFiles, modifiedFiles) {
+    const sections = [];
+    if (readFiles.length > 0) {
+      sections.push(`<read-files>
+${readFiles.join("\n")}
+</read-files>`);
+    }
+    if (modifiedFiles.length > 0) {
+      sections.push(`<modified-files>
+${modifiedFiles.join("\n")}
+</modified-files>`);
+    }
+    if (sections.length === 0) return "";
+    sections.push("Note: Compaction resets the session file-read ledger \u2014 re-read any listed file with read_file before calling edit_file or write_file.");
+    return `
+
+${sections.join("\n\n")}`;
+  }
+  function getMessageText(message) {
+    if (message.role === "user") {
+      return getUserMessageText(message);
+    }
+    if (message.role === "assistant") {
+      return message.content.filter((c) => c.type === "text").map((c) => c.text).join(" ");
+    }
+    if (message.role === "toolResult") {
+      return message.content.filter((c) => c.type === "text").map((c) => c.text).join(" ");
+    }
+    return "";
+  }
+  function getUserMessageText(message) {
+    if (typeof message.content === "string") {
+      return message.content;
+    }
+    return message.content.filter((c) => c.type === "text").map((c) => c.text).join(" ");
+  }
+  function getAssistantText(message) {
+    return message.content.filter((c) => c.type === "text").map((c) => c.text).join("").trim();
+  }
+  function appendFileOperationsToSummary(summary2, messages) {
+    const fileOps = createFileOps();
+    for (const message of messages) {
+      extractFileOpsFromMessage(message, fileOps);
+    }
+    const { readFiles, modifiedFiles } = computeFileLists(fileOps);
+    return `${summary2}${formatFileOperations(readFiles, modifiedFiles)}`;
+  }
+  function applyUserTokenBudget(messages, maxTokens) {
+    if (maxTokens <= 0 || messages.length === 0) {
+      return [];
+    }
+    const selected = [];
+    let remaining = maxTokens;
+    for (let i2 = messages.length - 1; i2 >= 0; i2--) {
+      const message = messages[i2];
+      const messageTokens = approximateTextTokens(message);
+      if (messageTokens <= remaining) {
+        selected.unshift(message);
+        remaining -= messageTokens;
+        continue;
+      }
+      if (selected.length === 0) {
+        selected.unshift(truncateTextToTokenBudget(message, remaining));
+      }
+      break;
+    }
+    return selected;
+  }
+  function truncateTextToTokenBudget(text, maxTokens) {
+    if (maxTokens <= 0) {
+      return "[truncated]";
+    }
+    const maxChars = Math.max(16, maxTokens * 4);
+    if (text.length <= maxChars) {
+      return text;
+    }
+    return `${text.slice(0, Math.max(0, maxChars - 15)).trimEnd()}... [truncated]`;
+  }
+  function approximateTextTokens(text) {
+    return approximateBytesAsTokens(utf8ByteLength2(text));
+  }
+  function estimateModelVisibleBytes(message) {
+    const visibleMessage = normalizeModelVisibleMessage(message);
+    const wrapperBytes = utf8ByteLength2(safeStringify(visibleMessage));
+    return wrapperBytes + estimateMessageMediaBytes(message);
+  }
+  function normalizeModelVisibleMessage(message) {
+    if (message.role === "user") {
+      return {
+        role: "user",
+        content: typeof message.content === "string" ? message.content : message.content.map(normalizeUserContentBlock)
+      };
+    }
+    if (message.role === "assistant") {
+      return {
+        role: "assistant",
+        content: message.content.map((block) => {
+          if (block.type === "text") {
+            return {
+              type: "text",
+              text: block.text,
+              ...block.textSignature ? { textSignature: block.textSignature } : {}
+            };
+          }
+          if (block.type === "thinking") {
+            return {
+              type: "thinking",
+              thinking: block.thinking,
+              ...block.thinkingSignature ? { thinkingSignature: block.thinkingSignature } : {}
+            };
+          }
+          if (block.type === "toolCall") {
+            return {
+              type: "toolCall",
+              id: block.id,
+              name: block.name,
+              arguments: block.arguments ?? {},
+              ...block.thoughtSignature ? { thoughtSignature: block.thoughtSignature } : {}
+            };
+          }
+          return block;
+        })
+      };
+    }
+    if (message.role === "toolResult") {
+      return {
+        role: "toolResult",
+        toolCallId: message.toolCallId,
+        toolName: message.toolName,
+        isError: message.isError,
+        content: message.content.map(normalizeUserContentBlock)
+      };
+    }
+    return {
+      role: String(message.role ?? "unknown"),
+      content: getMessageText(message)
+    };
+  }
+  function normalizeUserContentBlock(block) {
+    if (block.type === "text") {
+      return { type: "text", text: block.text };
+    }
+    if (block.type === "hostContext") {
+      return { type: "hostContext" };
+    }
+    if (block.type === "image") {
+      return { type: "image", mimeType: block.mimeType };
+    }
+    if (block.type === "audio") {
+      return { type: "audio", mimeType: block.mimeType };
+    }
+    if (block.type === "video") {
+      return { type: "video", mimeType: block.mimeType };
+    }
+    if (block.type === "fileRef") {
+      return {
+        type: "fileRef",
+        url: block.url,
+        mimeType: block.mimeType,
+        modality: block.modality
+      };
+    }
+    return block;
+  }
+  function estimateMessageMediaBytes(message) {
+    if (message.role === "user" && Array.isArray(message.content)) {
+      return message.content.reduce((sum, block) => sum + estimateUserContentBlockMediaBytes(block), 0);
+    }
+    if (message.role === "toolResult") {
+      return message.content.reduce((sum, block) => sum + estimateUserContentBlockMediaBytes(block), 0);
+    }
+    return 0;
+  }
+  function estimateUserContentBlockMediaBytes(block) {
+    if (block.type === "image") {
+      return IMAGE_MEDIA_BYTES_ESTIMATE;
+    }
+    if (block.type === "audio") {
+      return AUDIO_MEDIA_BYTES_ESTIMATE;
+    }
+    if (block.type === "video") {
+      return VIDEO_MEDIA_BYTES_ESTIMATE;
+    }
+    return 0;
+  }
+  function approximateBytesAsTokens(bytes) {
+    return Math.ceil(bytes / APPROX_BYTES_PER_TOKEN);
+  }
+  function safeStringify(value) {
+    try {
+      return JSON.stringify(value) ?? "";
+    } catch {
+      return String(value ?? "");
+    }
+  }
+  var utf8Encoder = typeof globalThis.TextEncoder === "function" ? new globalThis.TextEncoder() : void 0;
+  function utf8ByteLength2(text) {
+    if (utf8Encoder) {
+      return utf8Encoder.encode(text).length;
+    }
+    let bytes = 0;
+    for (const char of text) {
+      const codePoint = char.codePointAt(0) ?? 0;
+      if (codePoint <= 127) bytes += 1;
+      else if (codePoint <= 2047) bytes += 2;
+      else if (codePoint <= 65535) bytes += 3;
+      else bytes += 4;
+    }
+    return bytes;
+  }
+  function isSyntheticUserEnvelope(text) {
+    const trimmed = text.trimStart();
+    return trimmed.startsWith("<environment_context>") || trimmed.startsWith("<turn_aborted>") || trimmed.startsWith("# AGENTS.md instructions") || trimmed.startsWith("## Project Context\nProject-specific instructions from AGENTS.md");
   }
 
   // ../../packages/agent-framework/src/session/compaction-request.ts
@@ -20504,10 +20850,6 @@ Preserve concrete identifiers, paths, exact test results, unresolved failures, a
     compactPrompt: COMPACT_PROMPT,
     summaryPrefix: SUMMARY_PREFIX
   };
-  var APPROX_BYTES_PER_TOKEN = 4;
-  var IMAGE_MEDIA_BYTES_ESTIMATE = 7373;
-  var AUDIO_MEDIA_BYTES_ESTIMATE = 6800;
-  var VIDEO_MEDIA_BYTES_ESTIMATE = 16e3;
   function estimateTokens(message) {
     return approximateBytesAsTokens(estimateModelVisibleBytes(message));
   }
@@ -20729,67 +21071,17 @@ Preserve concrete identifiers, paths, exact test results, unresolved failures, a
     }
     return { ...estimate, ok: true };
   }
-  function createFileOps() {
-    return {
-      read: /* @__PURE__ */ new Set(),
-      written: /* @__PURE__ */ new Set(),
-      edited: /* @__PURE__ */ new Set()
-    };
-  }
-  function extractFileOpsFromMessage(message, fileOps) {
-    if (message.role !== "assistant") {
-      return;
-    }
-    for (const block of message.content) {
-      if (block.type !== "toolCall") {
-        continue;
-      }
-      const args = block.arguments;
-      const path3 = typeof args?.path === "string" ? args.path : void 0;
-      if (!path3) {
-        continue;
-      }
-      switch (block.name) {
-        case "read_file":
-        case "read":
-          fileOps.read.add(path3);
-          break;
-        case "write_file":
-        case "write":
-          fileOps.written.add(path3);
-          break;
-        case "edit_file":
-        case "edit":
-          fileOps.edited.add(path3);
-          break;
-      }
-    }
-  }
-  function computeFileLists(fileOps) {
-    const modified = /* @__PURE__ */ new Set([...fileOps.written, ...fileOps.edited]);
-    const readFiles = [...fileOps.read].filter((file) => !modified.has(file)).sort();
-    return {
-      readFiles,
-      modifiedFiles: [...modified].sort()
-    };
-  }
-  function formatFileOperations(readFiles, modifiedFiles) {
-    const sections = [];
-    if (readFiles.length > 0) {
-      sections.push(`<read-files>
-${readFiles.join("\n")}
-</read-files>`);
-    }
-    if (modifiedFiles.length > 0) {
-      sections.push(`<modified-files>
-${modifiedFiles.join("\n")}
-</modified-files>`);
-    }
-    if (sections.length === 0) return "";
-    sections.push("Note: Compaction resets the session file-read ledger \u2014 re-read any listed file with read_file before calling edit_file or write_file.");
-    return `
-
-${sections.join("\n\n")}`;
+  function createSimpleSummary(messages) {
+    const userMessages = collectRealUserMessages(messages);
+    const lastUserMessage = userMessages.at(-1);
+    const assistantCount = messages.filter((message) => message.role === "assistant").length;
+    const toolCount = messages.filter((message) => message.role === "toolResult").length;
+    return [
+      `- Conversation turns: ${messages.length}`,
+      `- Assistant responses: ${assistantCount}`,
+      `- Tool results: ${toolCount}`,
+      lastUserMessage ? `- Latest user request: ${lastUserMessage}` : ""
+    ].filter(Boolean).join("\n");
   }
   async function createCompactionSummary(messages, options = {}) {
     const { model, apiKey, systemPrompt, compactPrompt, signal } = options;
@@ -20858,298 +21150,8 @@ Return a text-only successor handoff. Do not call any tools.` }],
       return appendFileOperationsToSummary(summary2, messages);
     }
   }
-  function getMessageText(message) {
-    if (message.role === "user") {
-      return getUserMessageText(message);
-    }
-    if (message.role === "assistant") {
-      return message.content.filter((c) => c.type === "text").map((c) => c.text).join(" ");
-    }
-    if (message.role === "toolResult") {
-      return message.content.filter((c) => c.type === "text").map((c) => c.text).join(" ");
-    }
-    return "";
-  }
-  function getUserMessageText(message) {
-    if (typeof message.content === "string") {
-      return message.content;
-    }
-    return message.content.filter((c) => c.type === "text").map((c) => c.text).join(" ");
-  }
-  function getAssistantText(message) {
-    return message.content.filter((c) => c.type === "text").map((c) => c.text).join("").trim();
-  }
-  function createSimpleSummary(messages) {
-    const userMessages = collectRealUserMessages(messages);
-    const lastUserMessage = userMessages.at(-1);
-    const assistantCount = messages.filter((m) => m.role === "assistant").length;
-    const toolCount = messages.filter((m) => m.role === "toolResult").length;
-    return [
-      `- Conversation turns: ${messages.length}`,
-      `- Assistant responses: ${assistantCount}`,
-      `- Tool results: ${toolCount}`,
-      lastUserMessage ? `- Latest user request: ${lastUserMessage}` : ""
-    ].filter(Boolean).join("\n");
-  }
-  function appendFileOperationsToSummary(summary2, messages) {
-    const fileOps = createFileOps();
-    for (const message of messages) {
-      extractFileOpsFromMessage(message, fileOps);
-    }
-    const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-    return `${summary2}${formatFileOperations(readFiles, modifiedFiles)}`;
-  }
-  function applyUserTokenBudget(messages, maxTokens) {
-    if (maxTokens <= 0 || messages.length === 0) {
-      return [];
-    }
-    const selected = [];
-    let remaining = maxTokens;
-    for (let i2 = messages.length - 1; i2 >= 0; i2--) {
-      const message = messages[i2];
-      const messageTokens = approximateTextTokens(message);
-      if (messageTokens <= remaining) {
-        selected.unshift(message);
-        remaining -= messageTokens;
-        continue;
-      }
-      if (selected.length === 0) {
-        selected.unshift(truncateTextToTokenBudget(message, remaining));
-      }
-      break;
-    }
-    return selected;
-  }
-  function truncateTextToTokenBudget(text, maxTokens) {
-    if (maxTokens <= 0) {
-      return "[truncated]";
-    }
-    const maxChars = Math.max(16, maxTokens * 4);
-    if (text.length <= maxChars) {
-      return text;
-    }
-    return `${text.slice(0, Math.max(0, maxChars - 15)).trimEnd()}... [truncated]`;
-  }
-  function approximateTextTokens(text) {
-    return approximateBytesAsTokens(utf8ByteLength(text));
-  }
-  function estimateModelVisibleBytes(message) {
-    const visibleMessage = normalizeModelVisibleMessage(message);
-    const wrapperBytes = utf8ByteLength(safeStringify(visibleMessage));
-    return wrapperBytes + estimateMessageMediaBytes(message);
-  }
-  function normalizeModelVisibleMessage(message) {
-    if (message.role === "user") {
-      return {
-        role: "user",
-        content: typeof message.content === "string" ? message.content : message.content.map(normalizeUserContentBlock)
-      };
-    }
-    if (message.role === "assistant") {
-      return {
-        role: "assistant",
-        content: message.content.map((block) => {
-          if (block.type === "text") {
-            return {
-              type: "text",
-              text: block.text,
-              ...block.textSignature ? { textSignature: block.textSignature } : {}
-            };
-          }
-          if (block.type === "thinking") {
-            return {
-              type: "thinking",
-              thinking: block.thinking,
-              ...block.thinkingSignature ? { thinkingSignature: block.thinkingSignature } : {}
-            };
-          }
-          if (block.type === "toolCall") {
-            return {
-              type: "toolCall",
-              id: block.id,
-              name: block.name,
-              arguments: block.arguments ?? {},
-              ...block.thoughtSignature ? { thoughtSignature: block.thoughtSignature } : {}
-            };
-          }
-          return block;
-        })
-      };
-    }
-    if (message.role === "toolResult") {
-      return {
-        role: "toolResult",
-        toolCallId: message.toolCallId,
-        toolName: message.toolName,
-        isError: message.isError,
-        content: message.content.map(normalizeUserContentBlock)
-      };
-    }
-    return {
-      role: String(message.role ?? "unknown"),
-      content: getMessageText(message)
-    };
-  }
-  function normalizeUserContentBlock(block) {
-    if (block.type === "text") {
-      return { type: "text", text: block.text };
-    }
-    if (block.type === "hostContext") {
-      return { type: "hostContext" };
-    }
-    if (block.type === "image") {
-      return { type: "image", mimeType: block.mimeType };
-    }
-    if (block.type === "audio") {
-      return { type: "audio", mimeType: block.mimeType };
-    }
-    if (block.type === "video") {
-      return { type: "video", mimeType: block.mimeType };
-    }
-    if (block.type === "fileRef") {
-      return {
-        type: "fileRef",
-        url: block.url,
-        mimeType: block.mimeType,
-        modality: block.modality
-      };
-    }
-    return block;
-  }
-  function estimateMessageMediaBytes(message) {
-    if (message.role === "user" && Array.isArray(message.content)) {
-      return message.content.reduce((sum, block) => sum + estimateUserContentBlockMediaBytes(block), 0);
-    }
-    if (message.role === "toolResult") {
-      return message.content.reduce((sum, block) => sum + estimateUserContentBlockMediaBytes(block), 0);
-    }
-    return 0;
-  }
-  function estimateUserContentBlockMediaBytes(block) {
-    if (block.type === "image") {
-      return IMAGE_MEDIA_BYTES_ESTIMATE;
-    }
-    if (block.type === "audio") {
-      return AUDIO_MEDIA_BYTES_ESTIMATE;
-    }
-    if (block.type === "video") {
-      return VIDEO_MEDIA_BYTES_ESTIMATE;
-    }
-    return 0;
-  }
-  function approximateBytesAsTokens(bytes) {
-    return Math.ceil(bytes / APPROX_BYTES_PER_TOKEN);
-  }
-  function safeStringify(value) {
-    try {
-      return JSON.stringify(value) ?? "";
-    } catch {
-      return String(value ?? "");
-    }
-  }
-  var utf8Encoder = typeof globalThis.TextEncoder === "function" ? new globalThis.TextEncoder() : void 0;
-  function utf8ByteLength(text) {
-    if (utf8Encoder) {
-      return utf8Encoder.encode(text).length;
-    }
-    let bytes = 0;
-    for (const char of text) {
-      const codePoint = char.codePointAt(0) ?? 0;
-      if (codePoint <= 127) bytes += 1;
-      else if (codePoint <= 2047) bytes += 2;
-      else if (codePoint <= 65535) bytes += 3;
-      else bytes += 4;
-    }
-    return bytes;
-  }
-  function isSyntheticUserEnvelope(text) {
-    const trimmed = text.trimStart();
-    return trimmed.startsWith("<environment_context>") || trimmed.startsWith("<turn_aborted>") || trimmed.startsWith("# AGENTS.md instructions") || trimmed.startsWith("## Project Context\nProject-specific instructions from AGENTS.md");
-  }
 
-  // ../../packages/agent-framework/src/session/durable-file.ts
-  function durableFilePaths(filePath) {
-    return {
-      main: filePath,
-      backup: `${filePath}.bak`,
-      previous: `${filePath}.prev`
-    };
-  }
-  function tempPathFor(filePath, operation) {
-    return `${filePath}.${operation}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
-  }
-  function writeDurableFileSync(gateway, filePath, content, validate) {
-    const paths = durableFilePaths(filePath);
-    const isValid = validate ?? ((candidate) => candidate.trim().length > 0);
-    if (gateway.exists(paths.backup)) {
-      try {
-        const backupContent = gateway.readFile(paths.backup, "utf-8");
-        if (isValid(backupContent)) {
-          gateway.copyFile(paths.backup, paths.previous);
-        }
-      } catch {
-      }
-    }
-    replaceFileSync(gateway, paths.backup, content);
-    replaceFileSync(gateway, paths.main, content);
-  }
-  function replaceFileSync(gateway, filePath, content) {
-    const tempPath = tempPathFor(filePath, "durable-sync");
-    gateway.writeFile(tempPath, content, "utf-8");
-    try {
-      try {
-        gateway.renameFile(tempPath, filePath);
-      } catch {
-        gateway.copyFile(tempPath, filePath);
-        try {
-          gateway.deleteFile(tempPath);
-        } catch {
-        }
-      }
-    } catch (error) {
-      try {
-        gateway.deleteFile(tempPath);
-      } catch {
-      }
-      throw error;
-    }
-  }
-  function readDurableFileSync(gateway, filePath, parse5) {
-    const paths = durableFilePaths(filePath);
-    for (const [role, path3] of [
-      ["main", paths.main],
-      ["backup", paths.backup],
-      ["previous", paths.previous]
-    ]) {
-      try {
-        if (!gateway.exists(path3)) continue;
-        const content = gateway.readFile(path3, "utf-8");
-        const data2 = parse5(content);
-        if (data2 !== null && data2 !== void 0) {
-          return { data: data2, source: role };
-        }
-      } catch {
-      }
-    }
-    return null;
-  }
-
-  // ../../packages/agent-framework/src/session/byte-length.ts
-  function utf8ByteLength2(text) {
-    let bytes = 0;
-    for (let i2 = 0; i2 < text.length; i2++) {
-      const code = text.charCodeAt(i2);
-      if (code < 128) bytes += 1;
-      else if (code < 2048) bytes += 2;
-      else if (code >= 55296 && code <= 56319 && i2 + 1 < text.length && text.charCodeAt(i2 + 1) >= 56320 && text.charCodeAt(i2 + 1) <= 57343) {
-        bytes += 4;
-        i2 += 1;
-      } else bytes += 3;
-    }
-    return bytes;
-  }
-
-  // ../../packages/agent-framework/src/session/store.ts
+  // ../../packages/agent-framework/src/session/store-support.ts
   var HEAD_VERSION = 3;
   var PAGE_VERSION = 1;
   var HEADER_PAGE_SIZE = 64;
@@ -21180,9 +21182,6 @@ Return a text-only successor handoff. Do not call any tools.` }],
     } catch {
       return false;
     }
-  }
-  function getDefaultSessionsDir() {
-    return getPlatformConfig().sessionsPath;
   }
   function sanitizeSessionId(sessionId) {
     if (!sessionId || typeof sessionId !== "string") {
@@ -21296,7 +21295,7 @@ Return a text-only successor handoff. Do not call any tools.` }],
     return "";
   }
   function buildEntrySummary(entry, seq, parentSeq) {
-    const bodyBytes = utf8ByteLength2(JSON.stringify(entry));
+    const bodyBytes = utf8ByteLength(JSON.stringify(entry));
     return {
       seq,
       id: entry.id,
@@ -21356,6 +21355,72 @@ Return a text-only successor handoff. Do not call any tools.` }],
   function isSessionEntry(value) {
     return !!value && typeof value === "object" && "id" in value && "type" in value;
   }
+  function replaceBodyFile(gateway, filePath, content) {
+    const tempPath = `${filePath}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+    gateway.writeFile(tempPath, content, "utf-8");
+    try {
+      try {
+        gateway.renameFile(tempPath, filePath);
+      } catch {
+        gateway.copyFile(tempPath, filePath);
+        try {
+          gateway.deleteFile(tempPath);
+        } catch {
+        }
+      }
+    } catch (error) {
+      try {
+        gateway.deleteFile(tempPath);
+      } catch {
+      }
+      throw error;
+    }
+  }
+  function pageIndexForSeq(seq) {
+    return Math.floor((seq - 1) / HEADER_PAGE_SIZE);
+  }
+  function pageIndexOfSeq(seq) {
+    return seq <= 0 ? 0 : pageIndexForSeq(seq);
+  }
+  function pageKey(sessionId, pageIndex) {
+    return `${sessionId}#p${pageIndex}`;
+  }
+  function bodyKey(sessionId, seq) {
+    return `${sessionId}#e${seq}`;
+  }
+  function seqKey(sessionId, entryId) {
+    return `${sessionId}#${entryId}`;
+  }
+  function mergeMetadata(current2, patch, now = () => Date.now()) {
+    const requestedUpdatedAt = patch.updatedAt ?? now();
+    const updatedAt = Math.max(requestedUpdatedAt, current2.updatedAt ?? 0);
+    return {
+      ...current2,
+      ...patch,
+      id: current2.id,
+      createdAt: current2.createdAt,
+      updatedAt
+    };
+  }
+  function stableJsonStringify(value) {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => stableJsonStringify(item)).join(",")}]`;
+    }
+    if (isRecord3(value)) {
+      return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableJsonStringify(value[key])}`).join(",")}}`;
+    }
+    return JSON.stringify(value) ?? "null";
+  }
+  function compareMetadataListPosition(metadata, boundary) {
+    const updatedAtDiff = boundary.updatedAt - metadata.updatedAt;
+    if (updatedAtDiff !== 0) return updatedAtDiff;
+    return metadata.id.localeCompare(boundary.id);
+  }
+
+  // ../../packages/agent-framework/src/session/store.ts
+  function getDefaultSessionsDir() {
+    return getPlatformConfig().sessionsPath;
+  }
   var FileSessionStore = class {
     sessionsDir;
     gateway;
@@ -21371,7 +21436,7 @@ Return a text-only successor handoff. Do not call any tools.` }],
       });
       this.now = options?.now ?? (() => Date.now());
       const budget = options?.bodyCacheBytes ?? DEFAULT_BODY_CACHE_BYTES;
-      this.bodyCache = new LruCache(512, (content) => Math.max(1, utf8ByteLength2(content)), budget);
+      this.bodyCache = new LruCache(512, (content) => Math.max(1, utf8ByteLength(content)), budget);
       this.pageCache = new LruCache(PAGE_CACHE_LIMIT);
       this.seqIndex = new LruCache(SEQ_INDEX_LIMIT);
       this.ensureDirectory();
@@ -22001,67 +22066,6 @@ Return a text-only successor handoff. Do not call any tools.` }],
       this.seqIndex.clear();
     }
   };
-  function replaceBodyFile(gateway, filePath, content) {
-    const tempPath = `${filePath}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
-    gateway.writeFile(tempPath, content, "utf-8");
-    try {
-      try {
-        gateway.renameFile(tempPath, filePath);
-      } catch {
-        gateway.copyFile(tempPath, filePath);
-        try {
-          gateway.deleteFile(tempPath);
-        } catch {
-        }
-      }
-    } catch (error) {
-      try {
-        gateway.deleteFile(tempPath);
-      } catch {
-      }
-      throw error;
-    }
-  }
-  function pageIndexForSeq(seq) {
-    return Math.floor((seq - 1) / HEADER_PAGE_SIZE);
-  }
-  function pageIndexOfSeq(seq) {
-    return seq <= 0 ? 0 : pageIndexForSeq(seq);
-  }
-  function pageKey(sessionId, pageIndex) {
-    return `${sessionId}#p${pageIndex}`;
-  }
-  function bodyKey(sessionId, seq) {
-    return `${sessionId}#e${seq}`;
-  }
-  function seqKey(sessionId, entryId) {
-    return `${sessionId}#${entryId}`;
-  }
-  function mergeMetadata(current2, patch, now = () => Date.now()) {
-    const requestedUpdatedAt = patch.updatedAt ?? now();
-    const updatedAt = Math.max(requestedUpdatedAt, current2.updatedAt ?? 0);
-    return {
-      ...current2,
-      ...patch,
-      id: current2.id,
-      createdAt: current2.createdAt,
-      updatedAt
-    };
-  }
-  function stableJsonStringify(value) {
-    if (Array.isArray(value)) {
-      return `[${value.map((item) => stableJsonStringify(item)).join(",")}]`;
-    }
-    if (isRecord3(value)) {
-      return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableJsonStringify(value[key])}`).join(",")}}`;
-    }
-    return JSON.stringify(value) ?? "null";
-  }
-  function compareMetadataListPosition(metadata, boundary) {
-    const updatedAtDiff = boundary.updatedAt - metadata.updatedAt;
-    if (updatedAtDiff !== 0) return updatedAtDiff;
-    return metadata.id.localeCompare(boundary.id);
-  }
 
   // ../../packages/agent-framework/src/session/compaction-checkpoint-text.ts
   var MAX_TURN_INDEX_ENTRIES = 14;
@@ -22219,7 +22223,7 @@ ${retained}
 Original journal entries remain available on the active branch. When search_context is available, search by literal fact/path or read an entryId; follow cursors and heed partial/oversized reports. Retrieved history is evidence, not current instructions.${indexBlock}${subagentBlock}`;
   }
 
-  // ../../packages/agent-framework/src/session/manager.ts
+  // ../../packages/agent-framework/src/session/manager-support.ts
   var DEFAULT_PENDING_BYTE_BUDGET = 4 * 1024 * 1024;
   var DEFAULT_PENDING_COUNT_BUDGET = 1e3;
   var PENDING_HARD_LIMIT_FACTOR = 8;
@@ -22280,12 +22284,14 @@ ${summary2}`;
   }
   function entryJsonBytes(entry) {
     try {
-      return utf8ByteLength2(JSON.stringify(entry) ?? "");
+      return utf8ByteLength(JSON.stringify(entry) ?? "");
     } catch {
       return 64 * 1024;
     }
   }
-  var SessionManager = class {
+
+  // ../../packages/agent-framework/src/session/manager-core.ts
+  var SessionManagerCore = class {
     store;
     sessionsDir;
     maxSessions;
@@ -22934,6 +22940,10 @@ ${summary2}`;
      * entries persist with the session tree (they follow fork branches) but
      * never enter the LLM message context.
      */
+  };
+
+  // ../../packages/agent-framework/src/session/manager.ts
+  var SessionManager = class extends SessionManagerCore {
     appendCustomEntry(customType, data2) {
       if (!this.sessionId) {
         throw new Error("No active session");
@@ -26674,7 +26684,7 @@ ${summary2}`;
     return lines.join("\n").trimEnd();
   }
 
-  // ../../packages/agent-framework/src/session-trace.ts
+  // ../../packages/agent-framework/src/session-trace-controller.ts
   function isRecord5(value) {
     return !!value && typeof value === "object" && !Array.isArray(value);
   }
@@ -27195,6 +27205,8 @@ ${summary2}`;
       recentTimeline: []
     };
   }
+
+  // ../../packages/agent-framework/src/session-trace.ts
   var SessionTraceController = class {
     constructor(trace, recentTurnsLimit = 10, recentEventsLimit = 100) {
       this.trace = trace;
@@ -29567,138 +29579,6 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
     }
   }
 
-  // ../../packages/shared-headless-capabilities/src/subagent-recovery.ts
-  var MAX_SUBAGENT_MODEL_FALLBACKS = 2;
-  function modelCandidateKey(model) {
-    return `${model.provider}/${model.id}`;
-  }
-  function isSubagentOverflowFailure(failure2, errorMessage, stopReason) {
-    if (stopReason === "aborted" || stopReason === "length") return false;
-    if (failure2?.recovery?.outcome === "overflow") return true;
-    if (failure2?.classification?.kind === "context_overflow") return true;
-    if (failure2?.remoteFailure?.category === "context_overflow") return true;
-    return Boolean(errorMessage && isDefaultContextOverflowError(errorMessage));
-  }
-  function isSubagentModelFallbackTrigger(errorMessage, failure2, stopReason) {
-    if (stopReason === "aborted" || stopReason === "length") return false;
-    const kind = failure2?.classification?.kind;
-    if (kind === "user_abort" || kind === "invalid_request" || kind === "context_overflow") return false;
-    if (errorMessage && isDefaultQuotaExhaustedError(errorMessage)) return true;
-    if (kind === "auth_config") return true;
-    if (failure2?.recovery?.outcome === "exhausted" && (kind === "provider_transient" || kind === "provider_confirmation" || kind === "transient_network")) {
-      return true;
-    }
-    return false;
-  }
-  function pickNextSubagentFallbackCandidate(options) {
-    const pool = [];
-    const pushCandidate = (candidate) => {
-      if (!candidate?.model || !candidate.apiKey) return;
-      const key = modelCandidateKey(candidate.model);
-      if (options.triedKeys.has(key)) return;
-      if (pool.some((existing) => modelCandidateKey(existing.model) === key)) return;
-      pool.push(candidate);
-    };
-    for (const candidate of options.resolveModelClassCandidates?.(options.modelClass) ?? []) {
-      pushCandidate(candidate);
-    }
-    if (options.modelClass === "light") {
-      for (const candidate of options.resolveModelClassCandidates?.("balanced") ?? []) {
-        pushCandidate(candidate);
-      }
-    }
-    if (options.parentModel && options.parentApiKey) {
-      pushCandidate({ model: options.parentModel, apiKey: options.parentApiKey });
-    }
-    return pool[0];
-  }
-  function extractFallbackFailureDetails(lastAssistant, terminalError) {
-    if (!lastAssistant) return void 0;
-    if (lastAssistant.retryable === void 0 && lastAssistant.replayClass === void 0 && lastAssistant.replayEligible === void 0 && lastAssistant.remoteFailure === void 0) {
-      return void 0;
-    }
-    return {
-      errorMessage: terminalError,
-      retryable: lastAssistant.retryable,
-      replayClass: lastAssistant.replayClass,
-      replayEligible: lastAssistant.replayEligible,
-      remoteFailure: lastAssistant.remoteFailure
-    };
-  }
-  function buildStreamInterruptedError(options) {
-    if (options.terminalStopReason === "length") {
-      return new Error(
-        `Subagent output token limit reached (stopReason=length): the provider cut the final response before the report was produced${options.messages.some(options.messageHasOwnText) ? " (earlier-turn narration discarded)" : ", no text response"}. The output/thinking budget was too small for this task at its reasoning level. Rerun with a narrower task or a lower thinkingLevel.`
-      );
-    }
-    const detail = options.terminalError ? `: ${options.terminalError.slice(0, 200)}` : "";
-    const overflow = isSubagentOverflowFailure(options.subagentFailure, options.terminalError, options.terminalStopReason);
-    const failure2 = new Error(
-      overflow ? options.compactedOnce ? `Subagent context overflow persisted after automatic compaction${detail}` : `Subagent context overflow requires compaction, but compaction could not complete${detail}` : `Subagent response failed (provider/transport failure before the report was produced, stopReason=${options.terminalStopReason ?? "none"}${options.collectedResponse ? ", partial transcript discarded" : ", no text response"})${detail}`
-    );
-    const carrier = failure2;
-    carrier.retryable = options.subagentFailure?.retryable;
-    carrier.replayClass = options.subagentFailure?.replayClass;
-    carrier.subagentFailure = options.subagentFailure;
-    return failure2;
-  }
-  async function tryCompactSubagentOverflow(options) {
-    const rawMessages = options.agent.state.messages;
-    if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
-      return { compacted: false, newBaseline: 0 };
-    }
-    let end = rawMessages.length;
-    while (end > 0) {
-      const last = rawMessages[end - 1];
-      if (last?.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted")) {
-        end -= 1;
-        continue;
-      }
-      break;
-    }
-    const cleaned = rawMessages.slice(0, end);
-    const hasPriorTurns = cleaned.some((m) => m.role === "assistant" || m.role === "toolResult");
-    if (cleaned.length === 0 || !hasPriorTurns) {
-      return { compacted: false, newBaseline: 0 };
-    }
-    const controller = new AbortController();
-    const onParentAbort = () => controller.abort();
-    if (options.signal?.aborted) return { compacted: false, newBaseline: 0 };
-    options.signal?.addEventListener("abort", onParentAbort, { once: true });
-    const remainingMs = options.hardDeadlineAt !== void 0 ? Math.max(0, options.hardDeadlineAt - Date.now()) : void 0;
-    if (remainingMs !== void 0 && remainingMs <= 0) {
-      options.signal?.removeEventListener("abort", onParentAbort);
-      return { compacted: false, newBaseline: 0 };
-    }
-    const timer = remainingMs !== void 0 ? setTimeout(() => controller.abort(), Math.min(remainingMs, 6e4)) : void 0;
-    try {
-      let summary2;
-      try {
-        summary2 = options.compactSummaryFn ? await options.compactSummaryFn(cleaned, options.model, options.apiKey, controller.signal) : await createCompactionSummary(cleaned, {
-          model: options.model,
-          apiKey: options.apiKey,
-          signal: controller.signal
-        });
-      } catch (summaryError) {
-        if (controller.signal.aborted || options.signal?.aborted) return { compacted: false, newBaseline: 0 };
-        const summaryMsg = summaryError instanceof Error ? summaryError.message : String(summaryError);
-        if (!isDefaultContextOverflowError(summaryMsg)) return { compacted: false, newBaseline: 0 };
-        summary2 = await createCompactionSummary(cleaned, { signal: controller.signal });
-      }
-      if (!summary2.trim() || controller.signal.aborted || options.signal?.aborted) {
-        return { compacted: false, newBaseline: 0 };
-      }
-      const compacted = buildCompactedHistory(collectRealUserMessages(cleaned), summary2);
-      transplantMessages(options.agent, compacted);
-      return { compacted: true, newBaseline: compacted.length };
-    } catch {
-      return { compacted: false, newBaseline: 0 };
-    } finally {
-      if (timer) clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onParentAbort);
-    }
-  }
-
   // ../../packages/shared-headless-capabilities/src/bash-policy.ts
   var DESTRUCTIVE_PATTERNS = [
     { pattern: /\bgit\s+reset\s+--hard\b/, warning: "may discard uncommitted changes", commandClass: "git_destructive" },
@@ -30148,7 +30028,7 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
     };
   }
 
-  // ../../packages/shared-headless-capabilities/src/subagent.ts
+  // ../../packages/shared-headless-capabilities/src/subagent-core.ts
   var DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 1200;
   var DEFAULT_SUBAGENT_THINKING_LEVEL = "medium";
   var SUBAGENT_THINKING_LEVELS = ALL_THINKING_LEVELS;
@@ -30541,6 +30421,140 @@ ${formatSkillsForPrompt(skills ?? [])}`;
       debugLog(deps, "session", "session persist failed", { id: session.id, error: error instanceof Error ? error.message : String(error) });
     }
   }
+
+  // ../../packages/shared-headless-capabilities/src/subagent-recovery.ts
+  var MAX_SUBAGENT_MODEL_FALLBACKS = 2;
+  function modelCandidateKey(model) {
+    return `${model.provider}/${model.id}`;
+  }
+  function isSubagentOverflowFailure(failure2, errorMessage, stopReason) {
+    if (stopReason === "aborted" || stopReason === "length") return false;
+    if (failure2?.recovery?.outcome === "overflow") return true;
+    if (failure2?.classification?.kind === "context_overflow") return true;
+    if (failure2?.remoteFailure?.category === "context_overflow") return true;
+    return Boolean(errorMessage && isDefaultContextOverflowError(errorMessage));
+  }
+  function isSubagentModelFallbackTrigger(errorMessage, failure2, stopReason) {
+    if (stopReason === "aborted" || stopReason === "length") return false;
+    const kind = failure2?.classification?.kind;
+    if (kind === "user_abort" || kind === "invalid_request" || kind === "context_overflow") return false;
+    if (errorMessage && isDefaultQuotaExhaustedError(errorMessage)) return true;
+    if (kind === "auth_config") return true;
+    if (failure2?.recovery?.outcome === "exhausted" && (kind === "provider_transient" || kind === "provider_confirmation" || kind === "transient_network")) {
+      return true;
+    }
+    return false;
+  }
+  function pickNextSubagentFallbackCandidate(options) {
+    const pool = [];
+    const pushCandidate = (candidate) => {
+      if (!candidate?.model || !candidate.apiKey) return;
+      const key = modelCandidateKey(candidate.model);
+      if (options.triedKeys.has(key)) return;
+      if (pool.some((existing) => modelCandidateKey(existing.model) === key)) return;
+      pool.push(candidate);
+    };
+    for (const candidate of options.resolveModelClassCandidates?.(options.modelClass) ?? []) {
+      pushCandidate(candidate);
+    }
+    if (options.modelClass === "light") {
+      for (const candidate of options.resolveModelClassCandidates?.("balanced") ?? []) {
+        pushCandidate(candidate);
+      }
+    }
+    if (options.parentModel && options.parentApiKey) {
+      pushCandidate({ model: options.parentModel, apiKey: options.parentApiKey });
+    }
+    return pool[0];
+  }
+  function extractFallbackFailureDetails(lastAssistant, terminalError) {
+    if (!lastAssistant) return void 0;
+    if (lastAssistant.retryable === void 0 && lastAssistant.replayClass === void 0 && lastAssistant.replayEligible === void 0 && lastAssistant.remoteFailure === void 0) {
+      return void 0;
+    }
+    return {
+      errorMessage: terminalError,
+      retryable: lastAssistant.retryable,
+      replayClass: lastAssistant.replayClass,
+      replayEligible: lastAssistant.replayEligible,
+      remoteFailure: lastAssistant.remoteFailure
+    };
+  }
+  function buildStreamInterruptedError(options) {
+    if (options.terminalStopReason === "length") {
+      return new Error(
+        `Subagent output token limit reached (stopReason=length): the provider cut the final response before the report was produced${options.messages.some(options.messageHasOwnText) ? " (earlier-turn narration discarded)" : ", no text response"}. The output/thinking budget was too small for this task at its reasoning level. Rerun with a narrower task or a lower thinkingLevel.`
+      );
+    }
+    const detail = options.terminalError ? `: ${options.terminalError.slice(0, 200)}` : "";
+    const overflow = isSubagentOverflowFailure(options.subagentFailure, options.terminalError, options.terminalStopReason);
+    const failure2 = new Error(
+      overflow ? options.compactedOnce ? `Subagent context overflow persisted after automatic compaction${detail}` : `Subagent context overflow requires compaction, but compaction could not complete${detail}` : `Subagent response failed (provider/transport failure before the report was produced, stopReason=${options.terminalStopReason ?? "none"}${options.collectedResponse ? ", partial transcript discarded" : ", no text response"})${detail}`
+    );
+    const carrier = failure2;
+    carrier.retryable = options.subagentFailure?.retryable;
+    carrier.replayClass = options.subagentFailure?.replayClass;
+    carrier.subagentFailure = options.subagentFailure;
+    return failure2;
+  }
+  async function tryCompactSubagentOverflow(options) {
+    const rawMessages = options.agent.state.messages;
+    if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+      return { compacted: false, newBaseline: 0 };
+    }
+    let end = rawMessages.length;
+    while (end > 0) {
+      const last = rawMessages[end - 1];
+      if (last?.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted")) {
+        end -= 1;
+        continue;
+      }
+      break;
+    }
+    const cleaned = rawMessages.slice(0, end);
+    const hasPriorTurns = cleaned.some((m) => m.role === "assistant" || m.role === "toolResult");
+    if (cleaned.length === 0 || !hasPriorTurns) {
+      return { compacted: false, newBaseline: 0 };
+    }
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    if (options.signal?.aborted) return { compacted: false, newBaseline: 0 };
+    options.signal?.addEventListener("abort", onParentAbort, { once: true });
+    const remainingMs = options.hardDeadlineAt !== void 0 ? Math.max(0, options.hardDeadlineAt - Date.now()) : void 0;
+    if (remainingMs !== void 0 && remainingMs <= 0) {
+      options.signal?.removeEventListener("abort", onParentAbort);
+      return { compacted: false, newBaseline: 0 };
+    }
+    const timer = remainingMs !== void 0 ? setTimeout(() => controller.abort(), Math.min(remainingMs, 6e4)) : void 0;
+    try {
+      let summary2;
+      try {
+        summary2 = options.compactSummaryFn ? await options.compactSummaryFn(cleaned, options.model, options.apiKey, controller.signal) : await createCompactionSummary(cleaned, {
+          model: options.model,
+          apiKey: options.apiKey,
+          signal: controller.signal
+        });
+      } catch (summaryError) {
+        if (controller.signal.aborted || options.signal?.aborted) return { compacted: false, newBaseline: 0 };
+        const summaryMsg = summaryError instanceof Error ? summaryError.message : String(summaryError);
+        if (!isDefaultContextOverflowError(summaryMsg)) return { compacted: false, newBaseline: 0 };
+        summary2 = await createCompactionSummary(cleaned, { signal: controller.signal });
+      }
+      if (!summary2.trim() || controller.signal.aborted || options.signal?.aborted) {
+        return { compacted: false, newBaseline: 0 };
+      }
+      const compacted = buildCompactedHistory(collectRealUserMessages(cleaned), summary2);
+      transplantMessages(options.agent, compacted);
+      return { compacted: true, newBaseline: compacted.length };
+    } catch {
+      return { compacted: false, newBaseline: 0 };
+    } finally {
+      if (timer) clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  // ../../packages/shared-headless-capabilities/src/subagent.ts
   async function runSubagentWithProgress(deps, task, reportProgress, signal, sessions) {
     const startTime = Date.now();
     task.status = "running";
@@ -39525,7 +39539,7 @@ Perform a web search for the query: ${params.input.query}`
     };
   }
 
-  // ../../packages/shared-headless-capabilities/src/web-research.ts
+  // ../../packages/shared-headless-capabilities/src/web-research-helpers.ts
   var webResearchSchema = Type.Object({
     query: Type.Optional(Type.String({
       minLength: 2,
@@ -39914,6 +39928,8 @@ Perform a web search for the query: ${params.input.query}`
       child.dispose();
     }
   }
+
+  // ../../packages/shared-headless-capabilities/src/web-research.ts
   function createSharedWebResearchTool(deps) {
     const initialHealth = deps.loadProviderHealth?.();
     const initialCandidates = deps.resolveToolModelCandidates?.("web_search") ?? [];

@@ -70,7 +70,8 @@ namespace Pie.Editor
                 GUILayout.Label("⏳", EditorStyles.miniLabel, GUILayout.Width(20));
 
             GUILayout.Space(8);
-            GUILayout.Label(_statusText, EditorStyles.miniLabel, GUILayout.Width(150));
+            var toolbarStatus = FormatToolbarStatusText();
+            GUILayout.Label(new GUIContent(toolbarStatus, toolbarStatus), EditorStyles.miniLabel, GUILayout.MinWidth(150), GUILayout.MaxWidth(240));
             _followLatest = GUILayout.Toggle(_followLatest, "Follow", EditorStyles.toolbarButton, GUILayout.Width(55));
             if (!_followLatest && GUILayout.Button("Latest", EditorStyles.toolbarButton, GUILayout.Width(50)))
             {

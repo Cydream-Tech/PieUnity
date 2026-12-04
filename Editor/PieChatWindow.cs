@@ -23,6 +23,9 @@ namespace Pie.Editor
         private List<ChatMessage> _messages = new List<ChatMessage>();
         private int _syncedBubbleCount = 0;
         private bool _isStreaming = false;
+        private double _streamStartedAt = 0;
+        private double _lastStreamActivityAt = 0;
+        private bool _sawStreamOutputThisTurn = false;
         private double _lastRepaintTime = 0;
         private readonly PiePresentationJournal _presentationJournal = new PiePresentationJournal();
         private readonly Dictionary<string, ChatMessage> _presentationBubbles = new Dictionary<string, ChatMessage>();
@@ -70,6 +73,7 @@ namespace Pie.Editor
         private const string PREF_THINKING_LEVEL = "Pie_ThinkingLevel";
         private const string PREF_API_PROTOCOL = "Pie_ApiProtocol";
         private const string PREF_CONFIRMATION_POLICY = "Pie_EditorConfirmationPolicy";
+        private const string PREF_LEGACY_SESSIONS_HINT_PREFIX = "Pie_LegacySessionsHint_";
 
         private string _apiKey    = "";
         private string _provider  = "openai";
@@ -579,6 +583,9 @@ namespace Pie.Editor
         {
             DisposeBridge();
             _isStreaming = false;  // reset any stuck streaming state
+            _streamStartedAt = 0;
+            _lastStreamActivityAt = 0;
+            _sawStreamOutputThisTurn = false;
             _presentationJournal.Clear();
             _presentationBubbles.Clear();
             _activePresentationItemId = "";
@@ -602,11 +609,86 @@ namespace Pie.Editor
                 // Push saved settings to JS
                 PushSettings();
                 _bridge.SendToJs("list_skills", "{}");
+                CheckLegacyProjectSessionsHint();
                 if (_autoResume && HasRecoverySnapshot())
                     ScheduleRecoveryRestore(PieChatSessionRecovery.RestoreDelaySeconds);
             }
 
             RefreshSessions();
+        }
+
+        private void NoteStreamActivity()
+        {
+            _lastStreamActivityAt = EditorApplication.timeSinceStartup;
+            _sawStreamOutputThisTurn = true;
+        }
+
+        private string FormatToolbarStatusText()
+        {
+            if (_isStreaming && _streamStartedAt > 0)
+            {
+                var now = EditorApplication.timeSinceStartup;
+                if (!_sawStreamOutputThisTurn)
+                {
+                    var waitSec = (int)Math.Max(0, Math.Floor(now - _streamStartedAt));
+                    if (waitSec >= 20) return $"Slow gateway ({waitSec}s) — Abort anytime";
+                    if (waitSec >= 3) return $"Waiting for gateway ({waitSec}s)...";
+                }
+                else if (_lastStreamActivityAt > 0)
+                {
+                    var idleSec = (int)Math.Max(0, Math.Floor(now - _lastStreamActivityAt));
+                    if (idleSec >= 8) return $"Streaming idle ({idleSec}s)...";
+                }
+            }
+            return _statusText;
+        }
+
+        private static string ComputeStableHashHex(string input)
+        {
+            unchecked
+            {
+                uint hash = 2166136261u;
+                var normalized = (input ?? "").ToLowerInvariant();
+                for (var i = 0; i < normalized.Length; i++)
+                {
+                    hash ^= normalized[i];
+                    hash *= 16777619u;
+                }
+                return hash.ToString("X8");
+            }
+        }
+
+        private void CheckLegacyProjectSessionsHint()
+        {
+            try
+            {
+                var projectRoot = Directory.GetParent(Application.dataPath)?.FullName;
+                if (string.IsNullOrEmpty(projectRoot)) return;
+                var prefKey = PREF_LEGACY_SESSIONS_HINT_PREFIX + ComputeStableHashHex(projectRoot);
+                if (EditorPrefs.GetBool(prefKey, false)) return;
+
+                var legacyDir = Path.Combine(projectRoot, ".pie", "sessions");
+                if (!Directory.Exists(legacyDir)) return;
+
+                var currentDir = PieProjectPaths.GetSessionsDirectory();
+                var legacyFull = Path.GetFullPath(legacyDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                var currentFull = string.IsNullOrEmpty(currentDir)
+                    ? ""
+                    : Path.GetFullPath(currentDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (string.Equals(legacyFull, currentFull, StringComparison.OrdinalIgnoreCase)) return;
+
+                var hasEntries = Directory.GetFileSystemEntries(legacyDir).Length > 0;
+                if (!hasEntries) return;
+
+                EditorPrefs.SetBool(prefKey, true);
+                var notice = $"Legacy sessions folder detected at .pie/sessions. Pie now stores sessions in {currentDir}; .pie/sessions is no longer read and can be deleted manually after verifying you no longer need it.";
+                PieDiagnostics.Info("[PieChatWindow] " + notice);
+                AddSystemMessage("ℹ " + notice);
+            }
+            catch (Exception ex)
+            {
+                PieDiagnostics.Warning($"[PieChatWindow] Legacy sessions check skipped: {ex.Message}");
+            }
         }
 
         private void HandleBeforeAssemblyReload()
@@ -638,6 +720,9 @@ namespace Pie.Editor
             }
 
             _isStreaming = false;
+            _streamStartedAt = 0;
+            _lastStreamActivityAt = 0;
+            _sawStreamOutputThisTurn = false;
             _statusText = "Interrupted by C# compilation";
 
             if (_messages != null)

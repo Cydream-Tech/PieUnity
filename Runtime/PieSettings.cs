@@ -53,7 +53,7 @@ namespace Pie
 
 // <pie-unity-merged-runtime>
 #if !PIE_UNITY_SPLIT_SOURCES
-// Auto-generated from the 12 PIE_UNITY_SPLIT_SOURCES files by
+// Auto-generated from the 14 PIE_UNITY_SPLIT_SOURCES files by
 // scripts/sync-pie-unity-merged-runtime.mjs — do not hand-edit this section.
 // Unity 6000 can keep stale import state for local package scripts after malformed meta files.
 // Keep these runtime definitions in an already-imported script so the package compiles deterministically.
@@ -2125,7 +2125,7 @@ namespace Pie
     // Merged from Runtime/UnityCapabilities/PieUnityCapabilitiesConstants.cs
     public static class PieUnityCapabilitiesConstants
     {
-        public const string Version = "0.1.63";
+        public const string Version = "0.1.64";
         public const int DefaultPort = 8091;
         public const int MaxPort = 8100;
         public const int RegistryTtlSeconds = 120;
@@ -2437,7 +2437,7 @@ namespace Pie
     using UnityEngine;
 
     // Merged from Runtime/UnityCapabilities/PieUnityCapabilityRegistry.cs
-    public static class PieUnityCapabilityRegistry
+    public static partial class PieUnityCapabilityRegistry
     {
         private sealed class CapabilityRegistration
         {
@@ -3013,6 +3013,19 @@ namespace Pie
             }
         }
 
+    }
+}
+
+namespace Pie
+{
+    using System;
+    using System.Collections.Generic;
+    using System.Linq;
+    using UnityEngine;
+
+    // Merged from Runtime/UnityCapabilities/PieUnityCapabilityRegistry.RuntimeHosts.cs
+    public static partial class PieUnityCapabilityRegistry
+    {
         private static string ValidateRuntimeHostDescriptors(string hostNamespace, PieUnityCapabilityDescriptor[] descriptors)
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -3591,7 +3604,7 @@ namespace Pie
     using UnityEngine.SceneManagement;
 
     // Merged from Runtime/UnityCapabilities/PieUnityHostRuntime.cs
-    public static class PieUnityHostRuntime
+    public static partial class PieUnityHostRuntime
     {
         public static string QueryJson(string argsJson)
         {
@@ -4381,6 +4394,21 @@ namespace Pie
             return text.Length;
         }
 
+    }
+}
+
+namespace Pie
+{
+    using System;
+    using System.Collections.Generic;
+    using System.Globalization;
+    using System.Reflection;
+    using UnityEngine;
+    using UnityEngine.SceneManagement;
+
+    // Merged from Runtime/UnityCapabilities/PieUnityHostRuntime.SceneQueries.cs
+    public static partial class PieUnityHostRuntime
+    {
         private static string ReadJsonStringOrRaw(string raw)
         {
             raw = (raw ?? "").Trim();

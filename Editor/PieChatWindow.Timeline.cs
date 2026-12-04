@@ -581,6 +581,10 @@ namespace Pie.Editor
             });
 
             _isStreaming = true;
+            var streamNow = EditorApplication.timeSinceStartup;
+            _streamStartedAt = streamNow;
+            _lastStreamActivityAt = streamNow;
+            _sawStreamOutputThisTurn = false;
             _statusText = "Thinking...";
             var previousLastSubmittedInputText = _lastSubmittedInputText;
             _lastSubmittedInputText = text;
@@ -615,6 +619,9 @@ namespace Pie.Editor
             if (_bridge?.IsInitialized != true) return;
             _bridge.SendToJs("abort", "{}");
             _isStreaming = false;
+            _streamStartedAt = 0;
+            _lastStreamActivityAt = 0;
+            _sawStreamOutputThisTurn = false;
             ClearRunningMessages();
             _statusText = "Aborted";
         }
