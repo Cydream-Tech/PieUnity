@@ -8454,6 +8454,31 @@ var _PieAgent = (() => {
     }
     return metadata.length > 0 ? `${message} (${metadata.join(", ")})` : message;
   }
+  function extractResponsesOutputText(parsed) {
+    if (!isRecord(parsed)) return "";
+    if (typeof parsed.output_text === "string" && parsed.output_text.trim()) {
+      return parsed.output_text.trim();
+    }
+    if (Array.isArray(parsed.output)) {
+      const parts = [];
+      for (const item of parsed.output) {
+        if (!isRecord(item)) continue;
+        if (item.type !== void 0 && item.type !== "message") continue;
+        if (typeof item.content === "string") {
+          if (item.content.trim()) parts.push(item.content);
+          continue;
+        }
+        if (!Array.isArray(item.content)) continue;
+        for (const part of item.content) {
+          if (!isRecord(part)) continue;
+          if (part.type !== void 0 && part.type !== "output_text" && part.type !== "text") continue;
+          if (typeof part.text === "string" && part.text.trim()) parts.push(part.text);
+        }
+      }
+      return parts.join("\n").trim();
+    }
+    return "";
+  }
 
   // ../../packages/ai/src/providers/responses/responses-remote-failure.ts
   var MAX_TEXT = 4096;
@@ -8470,16 +8495,28 @@ var _PieAgent = (() => {
     "gateway_timeout",
     "request_timeout"
   ]);
-  var QUOTA_OR_BILLING_FIELDS = /billing|insufficient_quota|insufficient_balance|plan_quota_exhausted|credit_protection|credit|usage_limit|spend_limit|arrearage/;
-  var QUOTA_OR_BILLING_MESSAGE = /billing|insufficient[_ ]quota|plan[_ ]quota[_ ](?:exhausted|exceeded|depleted)|fresh plan quota.*required|credit protection|credits are disabled|exceeded[_ ]current[_ ]quota|billing[_ ]hard[_ ]limit|(?:account|monthly|plan) quota (?:has been |is )?(?:exhausted|exceeded|depleted)|exceeded your current quota|insufficient[_ ](?:credit|balance)|credit balance|spend(?:ing)? limit|\barrearage\b|余额不足/;
+  var QUOTA_OR_BILLING_FIELDS = /billing_(?:hard_limit|not_active|limit|error)|insufficient_quota|insufficient_balance|insufficient_credit|plan_quota_(?:exhausted|exceeded|depleted)|credit_protection|credit_balance|spend_limit|arrearage/;
+  var QUOTA_OR_BILLING_MESSAGE = /insufficient[_ ]quota|plan[_ ]quota[_ ](?:exhausted|exceeded|depleted)|fresh plan quota.*required|credit[_ ]protection|credits are disabled|exceeded[_ ]current[_ ]quota|exceeded your current quota|billing[_ ]hard[_ ]limit|billing[_ ](?:limit|not active|disabled|required)|(?:account|monthly|billing|plan) quota (?:has been |is )?(?:exhausted|exceeded|depleted)|insufficient[_ ](?:credit|balance)|credit balance(?: is)? (?:too low|exhausted|depleted|insufficient)|spend(?:ing)? limit|\barrearage\b|余额不足|周限额|月限额|套餐配额|(?:您)?已达到.{0,12}(?:5\s*小时|每周|每月|本周|本月).{0,6}(?:使用)?上限|\b(?:5[\s-]?hour|5h|weekly|monthly)\s+(?:plan\s+|subscription\s+)?(?:usage\s+)?limit\b|\bplan\s+usage\s+limit\b/;
   var STREAM_LOSS_ERROR_PATTERN = /(?:sse|upstream) stream (?:aborted|closed before end|ended before response completed)|upstream_stream_error|\bsse_abort\b|ClientPayloadError|premature close|socket hang up|other side closed|(?:read\s+)?ECONNRESET|ETIMEDOUT|terminated/i;
   function extractErrorParts(value, status) {
-    const root = isRecord(value) ? value : {};
+    let normalizedValue = value;
+    if (typeof value === "string" && value.trimStart().startsWith("{")) {
+      const parsed = parseResponsesErrorBody(value);
+      if (isRecord(parsed)) normalizedValue = parsed;
+    }
+    const root = isRecord(normalizedValue) ? normalizedValue : {};
     const response = isRecord(root.response) ? root.response : {};
-    const error = isRecord(root.error) ? root.error : isRecord(response.error) ? response.error : root;
+    const error = isRecord(root.error) ? root.error : isRecord(response.error) ? response.error : isRecord(root.detail) ? root.detail : root;
     const code = typeof error.code === "string" ? error.code.slice(0, 128).toLowerCase() : "";
     const type = typeof error.type === "string" ? error.type.slice(0, 128).toLowerCase() : "";
-    const rawMessage = typeof value === "string" ? value : typeof error.message === "string" ? error.message : typeof root.message === "string" ? root.message : "";
+    const rawMessage = typeof normalizedValue === "string" ? normalizedValue : [
+      error.message,
+      error.detail,
+      root.message,
+      root.error,
+      response.error,
+      root.detail
+    ].filter((part) => typeof part === "string" && part.length > 0).join(" ");
     const message = rawMessage.slice(0, MAX_TEXT).toLowerCase();
     const httpStatus = status ?? root.status ?? root.statusCode;
     return { root, code, type, fields: `${code} ${type}`, message, httpStatus };
@@ -8494,12 +8531,23 @@ var _PieAgent = (() => {
   function responsesRemoteFailure(value, status, headers) {
     const { root, code, type, fields, message, httpStatus } = extractErrorParts(value, status);
     let category = "other";
-    if (/context_length_exceeded|context_window_exceeded|context_overflow/.test(fields) || /context (?:length|window).{0,60}(?:exceed|too (?:long|large))|maximum context length|exceeds.{0,30}context window/.test(message)) category = "context_overflow";
-    else if (QUOTA_OR_BILLING_FIELDS.test(fields) || QUOTA_OR_BILLING_MESSAGE.test(message)) category = "other";
-    else if (typeof httpStatus === "number" && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 429 && httpStatus !== 408) category = "other";
-    else if (httpStatus === 429 || httpStatus === 408 || typeof httpStatus === "number" && httpStatus >= 500 && httpStatus <= 599 && httpStatus !== 501 || transientCodes.has(code) || transientCodes.has(type) || /server (?:is )?overloaded|temporarily unavailable|internal server error|rate limit (?:exceeded|reached)|upstream stream aborted|clientpayloaderror/.test(message)) category = "transient";
+    let quotaExhausted = false;
+    if (/context_length_exceeded|context_window_exceeded|context_overflow/.test(fields) || /context (?:length|window).{0,60}(?:exceed|too (?:long|large))|maximum context length|exceeds.{0,30}context window/.test(message)) {
+      category = "context_overflow";
+    } else if (QUOTA_OR_BILLING_FIELDS.test(fields) || QUOTA_OR_BILLING_MESSAGE.test(message)) {
+      category = "other";
+      quotaExhausted = true;
+    } else if (typeof httpStatus === "number" && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 429 && httpStatus !== 408) {
+      category = "other";
+    } else if (httpStatus === 429 || httpStatus === 408 || typeof httpStatus === "number" && httpStatus >= 500 && httpStatus <= 599 && httpStatus !== 501 || transientCodes.has(code) || transientCodes.has(type) || /server (?:is )?overloaded|temporarily unavailable|internal server error|rate limit (?:exceeded|reached)|upstream stream aborted|clientpayloaderror/.test(message)) {
+      category = "transient";
+    }
     const retryAfterMs = parseRetryAfter(headers ?? root.headers);
-    return { category, ...retryAfterMs !== void 0 ? { retryAfterMs } : {} };
+    return {
+      category,
+      ...quotaExhausted ? { quotaExhausted: true } : {},
+      ...retryAfterMs !== void 0 ? { retryAfterMs } : {}
+    };
   }
   function parseRetryAfter(headers) {
     if (!headers || typeof headers !== "object") return void 0;
@@ -9010,15 +9058,15 @@ ${delta}`;
       this.diagnostics.terminalType = "response.incomplete";
       const response = this.requireTerminalResponse(raw);
       const reason = response?.incomplete_details?.reason;
-      if (reason === "content_filter" || reason === "steered" || reason === void 0) {
-        this.terminal = {
-          reason: "error",
-          response,
-          errorText: reason === "steered" ? "Response ended incomplete with reason 'steered' but no steering was sent." : `Response ended incomplete${reason ? ` (${reason})` : " without a reason"}.`
-        };
+      if (reason === "max_output_tokens" || reason === "max_tokens" || reason === "max_messages") {
+        this.terminal = { reason: "length", response };
         return this.closeResponse("response.incomplete");
       }
-      this.terminal = { reason: "length", response };
+      this.terminal = {
+        reason: "error",
+        response,
+        errorText: reason === "steered" ? "Response ended incomplete with reason 'steered' but no steering was sent." : `Response ended incomplete${reason ? ` (${reason})` : " without a reason"}.`
+      };
       return this.closeResponse("response.incomplete");
     }
     failedText(raw) {
@@ -14126,12 +14174,144 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
       responsesContinuation: compat.responsesContinuation ?? false,
       supportsReasoningSummary: compat.supportsReasoningSummary ?? false,
       reasoningSummary: compat.reasoningSummary ?? "auto",
-      timeoutReplay: compat.timeoutReplay ?? false
+      timeoutReplay: compat.timeoutReplay ?? false,
+      supportsPromptCacheKey: compat.supportsPromptCacheKey ?? false
     };
+  }
+
+  // ../../packages/ai/src/providers/responses/responses-continuation.ts
+  function jsonSha256(value) {
+    return hashJson(value);
+  }
+  function hashJson(value, parts) {
+    const utf8 = tryCreateUtf8Sha256Hasher();
+    try {
+      const hash = utf8 ? void 0 : createSha256Hasher();
+      const bytes = new Uint8Array(utf8 ? 0 : 8192);
+      let fragments = "";
+      let used = 0;
+      const byte = (n) => {
+        bytes[used++] = n;
+        if (used === bytes.length) {
+          hash.update(bytes);
+          used = 0;
+        }
+      };
+      const emit = (text) => {
+        if (utf8) {
+          if (fragments.length + text.length > 8192) {
+            if (fragments) utf8.updateUtf8(fragments);
+            fragments = "";
+          }
+          if (text.length >= 8192) utf8.updateUtf8(text);
+          else fragments += text;
+          return;
+        }
+        for (let i2 = 0; i2 < text.length; i2++) {
+          const cp = text.codePointAt(i2);
+          if (cp < 128) byte(cp);
+          else if (cp < 2048) {
+            byte(192 | cp >> 6);
+            byte(128 | cp & 63);
+          } else if (cp < 65536) {
+            byte(224 | cp >> 12);
+            byte(128 | cp >> 6 & 63);
+            byte(128 | cp & 63);
+          } else {
+            byte(240 | cp >> 18);
+            byte(128 | cp >> 12 & 63);
+            byte(128 | cp >> 6 & 63);
+            byte(128 | cp & 63);
+            i2++;
+          }
+        }
+      };
+      const string = (text) => {
+        emit('"');
+        for (let start = 0; start < text.length; ) {
+          let end = Math.min(start + 2048, text.length);
+          if (end < text.length && text.charCodeAt(end - 1) >= 55296 && text.charCodeAt(end - 1) <= 56319) end--;
+          const escaped = JSON.stringify(text.slice(start, end));
+          emit(escaped.slice(1, -1));
+          start = end;
+        }
+        emit('"');
+      };
+      const ancestors = /* @__PURE__ */ new Set();
+      const omitted = (v) => v === void 0 || typeof v === "function" || typeof v === "symbol";
+      const visit = (v) => {
+        if (typeof v === "string") {
+          string(v);
+          return;
+        }
+        if (v === null || typeof v !== "object") {
+          const encoded = JSON.stringify(v);
+          if (encoded === void 0) throw new TypeError("Not a JSON value");
+          emit(encoded);
+          return;
+        }
+        const prototype = Object.getPrototypeOf(v);
+        if (!Array.isArray(v) && prototype !== Object.prototype && prototype !== null || typeof v.toJSON === "function") throw new TypeError("Not a JSON snapshot");
+        if (ancestors.has(v)) throw new TypeError("Circular JSON snapshot");
+        ancestors.add(v);
+        if (Array.isArray(v)) {
+          emit("[");
+          for (let i2 = 0; i2 < v.length; i2++) {
+            if (Object.getOwnPropertyDescriptor(v, i2)?.get) throw new TypeError("Not a JSON snapshot");
+            if (i2) emit(",");
+            visit(omitted(v[i2]) ? null : v[i2]);
+          }
+          emit("]");
+        } else {
+          emit("{");
+          let first = true;
+          for (const key of Object.keys(v)) {
+            if (Object.getOwnPropertyDescriptor(v, key)?.get) throw new TypeError("Not a JSON snapshot");
+            const entry = v[key];
+            if (omitted(entry)) continue;
+            if (!first) emit(",");
+            first = false;
+            string(key);
+            emit(":");
+            visit(entry);
+          }
+          emit("}");
+        }
+        ancestors.delete(v);
+      };
+      if (parts) {
+        emit("[");
+        for (let i2 = 0; i2 < parts.count + parts.output.length; i2++) {
+          if (i2) emit(",");
+          const item = i2 < parts.count ? parts.input[i2] : parts.output[i2 - parts.count];
+          visit(omitted(item) ? null : item);
+        }
+        emit("]");
+      } else visit(value);
+      if (utf8) {
+        if (fragments) utf8.updateUtf8(fragments);
+        return utf8.digestHex();
+      }
+      if (used) hash.update(bytes.subarray(0, used));
+      return hash.digestHex();
+    } finally {
+      utf8?.dispose();
+    }
+  }
+  function inputSha256(input, count = input.length, output = []) {
+    return hashJson(void 0, { input, count, output });
   }
 
   // ../../packages/ai/src/providers/responses/responses-request.ts
   var MAX_REASONING_ENVELOPE_BYTES = 512 * 1024;
+  var MAX_PROMPT_CACHE_KEY_LEN = 64;
+  var SAFE_PROMPT_CACHE_KEY_RE = /^[\x21-\x7E]{1,64}$/;
+  function normalizePromptCacheKey(sessionId) {
+    const trimmed = sessionId.trim();
+    if (!trimmed) return void 0;
+    if (SAFE_PROMPT_CACHE_KEY_RE.test(trimmed)) return trimmed;
+    return `pie-${jsonSha256(trimmed).slice(0, MAX_PROMPT_CACHE_KEY_LEN - 4)}`;
+  }
   function decodeReasoningEnvelope(signature) {
     if (typeof signature !== "string" || signature.length === 0 || signature.length > MAX_REASONING_ENVELOPE_BYTES) {
       return null;
@@ -14279,6 +14459,10 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
     }
     if (compat.supportsStore) {
       params.store = compat.store;
+    }
+    if (compat.supportsPromptCacheKey && options?.cacheRetention !== "none" && typeof options?.sessionId === "string") {
+      const cacheKey = normalizePromptCacheKey(options.sessionId);
+      if (cacheKey) params.prompt_cache_key = cacheKey;
     }
     if (options?.maxTokens !== void 0 && options.maxTokens > 0) {
       params.max_output_tokens = options.maxTokens;
@@ -14635,129 +14819,6 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
       }
     })();
     return stream;
-  }
-
-  // ../../packages/ai/src/providers/responses/responses-continuation.ts
-  function jsonSha256(value) {
-    return hashJson(value);
-  }
-  function hashJson(value, parts) {
-    const utf8 = tryCreateUtf8Sha256Hasher();
-    try {
-      const hash = utf8 ? void 0 : createSha256Hasher();
-      const bytes = new Uint8Array(utf8 ? 0 : 8192);
-      let fragments = "";
-      let used = 0;
-      const byte = (n) => {
-        bytes[used++] = n;
-        if (used === bytes.length) {
-          hash.update(bytes);
-          used = 0;
-        }
-      };
-      const emit = (text) => {
-        if (utf8) {
-          if (fragments.length + text.length > 8192) {
-            if (fragments) utf8.updateUtf8(fragments);
-            fragments = "";
-          }
-          if (text.length >= 8192) utf8.updateUtf8(text);
-          else fragments += text;
-          return;
-        }
-        for (let i2 = 0; i2 < text.length; i2++) {
-          const cp = text.codePointAt(i2);
-          if (cp < 128) byte(cp);
-          else if (cp < 2048) {
-            byte(192 | cp >> 6);
-            byte(128 | cp & 63);
-          } else if (cp < 65536) {
-            byte(224 | cp >> 12);
-            byte(128 | cp >> 6 & 63);
-            byte(128 | cp & 63);
-          } else {
-            byte(240 | cp >> 18);
-            byte(128 | cp >> 12 & 63);
-            byte(128 | cp >> 6 & 63);
-            byte(128 | cp & 63);
-            i2++;
-          }
-        }
-      };
-      const string = (text) => {
-        emit('"');
-        for (let start = 0; start < text.length; ) {
-          let end = Math.min(start + 2048, text.length);
-          if (end < text.length && text.charCodeAt(end - 1) >= 55296 && text.charCodeAt(end - 1) <= 56319) end--;
-          const escaped = JSON.stringify(text.slice(start, end));
-          emit(escaped.slice(1, -1));
-          start = end;
-        }
-        emit('"');
-      };
-      const ancestors = /* @__PURE__ */ new Set();
-      const omitted = (v) => v === void 0 || typeof v === "function" || typeof v === "symbol";
-      const visit = (v) => {
-        if (typeof v === "string") {
-          string(v);
-          return;
-        }
-        if (v === null || typeof v !== "object") {
-          const encoded = JSON.stringify(v);
-          if (encoded === void 0) throw new TypeError("Not a JSON value");
-          emit(encoded);
-          return;
-        }
-        const prototype = Object.getPrototypeOf(v);
-        if (!Array.isArray(v) && prototype !== Object.prototype && prototype !== null || typeof v.toJSON === "function") throw new TypeError("Not a JSON snapshot");
-        if (ancestors.has(v)) throw new TypeError("Circular JSON snapshot");
-        ancestors.add(v);
-        if (Array.isArray(v)) {
-          emit("[");
-          for (let i2 = 0; i2 < v.length; i2++) {
-            if (Object.getOwnPropertyDescriptor(v, i2)?.get) throw new TypeError("Not a JSON snapshot");
-            if (i2) emit(",");
-            visit(omitted(v[i2]) ? null : v[i2]);
-          }
-          emit("]");
-        } else {
-          emit("{");
-          let first = true;
-          for (const key of Object.keys(v)) {
-            if (Object.getOwnPropertyDescriptor(v, key)?.get) throw new TypeError("Not a JSON snapshot");
-            const entry = v[key];
-            if (omitted(entry)) continue;
-            if (!first) emit(",");
-            first = false;
-            string(key);
-            emit(":");
-            visit(entry);
-          }
-          emit("}");
-        }
-        ancestors.delete(v);
-      };
-      if (parts) {
-        emit("[");
-        for (let i2 = 0; i2 < parts.count + parts.output.length; i2++) {
-          if (i2) emit(",");
-          const item = i2 < parts.count ? parts.input[i2] : parts.output[i2 - parts.count];
-          visit(omitted(item) ? null : item);
-        }
-        emit("]");
-      } else visit(value);
-      if (utf8) {
-        if (fragments) utf8.updateUtf8(fragments);
-        return utf8.digestHex();
-      }
-      if (used) hash.update(bytes.subarray(0, used));
-      return hash.digestHex();
-    } finally {
-      utf8?.dispose();
-    }
-  }
-  function inputSha256(input, count = input.length, output = []) {
-    return hashJson(void 0, { input, count, output });
   }
 
   // ../../packages/ai/src/providers/responses/responses-ws.ts
@@ -15399,6 +15460,38 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
       reasoningEffort
     });
   };
+
+  // ../../packages/ai/src/compat-merge.ts
+  var FORBIDDEN_MERGE_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+  function isPlainRecord(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  }
+  function deepMergePlainRecords(base, patch) {
+    const result = {};
+    if (isPlainRecord(base)) {
+      for (const [key, value] of Object.entries(base)) {
+        if (FORBIDDEN_MERGE_KEYS.has(key)) continue;
+        result[key] = isPlainRecord(value) ? deepMergePlainRecords({}, value) : value;
+      }
+    }
+    if (!isPlainRecord(patch)) return result;
+    for (const [key, value] of Object.entries(patch)) {
+      if (FORBIDDEN_MERGE_KEYS.has(key)) continue;
+      const current2 = result[key];
+      result[key] = isPlainRecord(current2) && isPlainRecord(value) ? deepMergePlainRecords(current2, value) : isPlainRecord(value) ? deepMergePlainRecords({}, value) : value;
+    }
+    return result;
+  }
+  function mergeModelCompat(...layers) {
+    let merged;
+    for (const layer of layers) {
+      if (!isPlainRecord(layer)) continue;
+      merged = merged ? deepMergePlainRecords(merged, layer) : deepMergePlainRecords({}, layer);
+    }
+    return merged;
+  }
 
   // ../../packages/ai/src/stream.ts
   function resolveApiProvider(api) {
@@ -20511,13 +20604,12 @@ ${compactSummary}`;
   }
 
   // ../../packages/agent-framework/src/session/remote-failure.ts
-  var QUOTA_EXHAUSTED_PATTERN = /insufficient[_ ]quota|plan[_ ]quota[_ ](?:exhausted|exceeded|depleted)|fresh plan quota.*required|credit[_ ]protection|credit protection|credits are disabled|exceeded[_ ]current[_ ]quota|exceeded your current quota|billing[_ ]hard[_ ]limit|insufficient[_ ]balance|credit balance is too low|\barrearage\b|余额不足|\b(?:account|monthly|billing|plan) quota (?:has been |is )?(?:exhausted|exceeded|depleted)|(?:您)?已达到.{0,12}(?:5\s*小时|每周|每月|本周|本月).{0,6}(?:使用)?上限|\b(?:5-?hour|weekly|monthly)\s+(?:plan\s+|subscription\s+)?usage\s+limit\b|\bplan\s+usage\s+limit\b/i;
   function isDefaultQuotaExhaustedError(errorMessage) {
-    return QUOTA_EXHAUSTED_PATTERN.test(errorMessage);
+    return isQuotaOrBillingFailure(errorMessage);
   }
   function classifyRemoteFailure(remote, message) {
     if (!remote || !["transient", "other", "context_overflow"].includes(remote.category)) return void 0;
-    if ((remote.category === "other" || remote.category === "transient") && isDefaultQuotaExhaustedError(message)) {
+    if (remote.quotaExhausted === true || (remote.category === "other" || remote.category === "transient") && isDefaultQuotaExhaustedError(message)) {
       return {
         kind: "auth_config",
         retryable: false,
@@ -20819,8 +20911,8 @@ ${sections.join("\n\n")}`;
   function isTransientCompactionFailure(error) {
     const record2 = error && typeof error === "object" ? error : void 0;
     const text = `${record2?.code ?? ""} ${record2?.message ?? String(error)}`;
-    if (record2?.name === "AbortError" || /request was aborted|local abort signal|user abort|user_interrupt|interrupted by user|esc pressed|ctrl\+c|\bcancel(?:led|ed)\b|insufficient[_ ]quota|exceeded[_ ]current[_ ]quota|exceeded your current quota|insufficient[_ ]balance|credit balance is too low|\barrearage\b|余额不足|\b(?:account|monthly|billing) quota (?:has been |is )?exhausted|billing|invalid api key|unauthorized|forbidden/i.test(text)) return false;
     const status = record2?.status ?? record2?.statusCode;
+    if (record2?.name === "AbortError" || /request was aborted|local abort signal|user abort|user_interrupt|interrupted by user|esc pressed|ctrl\+c|\bcancel(?:led|ed)\b|invalid api key|unauthorized|forbidden/i.test(text) || isQuotaOrBillingFailure(error, status) || isQuotaOrBillingFailure(text, status)) return false;
     if (status !== void 0) {
       if (status === 400 && AGY_BRIDGE_TRANSIENT_PATTERN.test(text)) return true;
       return status === 429 || status >= 500 && status <= 599;
@@ -21150,7 +21242,7 @@ Preserve concrete identifiers, paths, exact test results, unresolved failures, a
     ].filter(Boolean).join("\n");
   }
   async function createCompactionSummary(messages, options = {}) {
-    const { model, apiKey, systemPrompt, compactPrompt, signal } = options;
+    const { model, apiKey, systemPrompt, compactPrompt, signal, sessionId } = options;
     const throwIfAborted = () => {
       if (signal?.aborted) {
         throw new Error("Compaction aborted");
@@ -21186,6 +21278,7 @@ Return a text-only successor handoff. Do not call any tools.` }],
           {
             apiKey,
             signal,
+            ...sessionId ? { sessionId } : {},
             ...forceSseFallback ? { transport: "sse" } : {}
           }
         ).result();
@@ -29182,6 +29275,7 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
   }
   function isRetryableSubagentFailureFrom(facts) {
     if (facts.stopReason === "aborted" || facts.retryable === false) return false;
+    if (facts.remoteFailure?.quotaExhausted === true) return false;
     if (facts.replayClass === "stream_lost" || facts.replayClass === "stream_lost_partial") return true;
     const message = facts.errorMessage ?? "";
     if (isDefaultQuotaExhaustedError(message)) return false;
@@ -29255,6 +29349,7 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
       ...facts.remoteFailure !== void 0 ? {
         remoteFailure: {
           category: facts.remoteFailure.category,
+          ...facts.remoteFailure.quotaExhausted === true ? { quotaExhausted: true } : {},
           ...typeof facts.remoteFailure.retryAfterMs === "number" && Number.isFinite(facts.remoteFailure.retryAfterMs) && facts.remoteFailure.retryAfterMs >= 0 ? { retryAfterMs: facts.remoteFailure.retryAfterMs } : {}
         }
       } : {},
@@ -29898,24 +29993,529 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
     return false;
   }
 
+  // ../../packages/shared-headless-capabilities/src/bash-policy-segments.ts
+  var CMD_WRITE_HEADS = /* @__PURE__ */ new Set(["copy", "xcopy", "robocopy", "move", "mkdir", "md", "ren", "rename"]);
+  var CMD_IF_COMPARE_OPS = /* @__PURE__ */ new Set(["equ", "neq", "lss", "leq", "gtr", "geq"]);
+  var NON_SQL_TEXT_HEADS = /* @__PURE__ */ new Set(["rg", "grep", "git", "echo", "printf", "cat", "head", "tail", "wc", "sort", "uniq", "cut", "tr"]);
+  var GIT_GLOBAL_VALUE_FLAGS = /* @__PURE__ */ new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+  var GIT_MSG_VALUE_FLAGS = /* @__PURE__ */ new Set(["-m", "--message", "-F", "--file", "--author"]);
+  var GIT_DESTRUCTIVE_SUBCOMMANDS = /* @__PURE__ */ new Set(["reset", "push", "clean", "checkout", "restore", "stash", "branch", "commit", "merge"]);
+  var DESTRUCTIVE_CONTROL_PREFIXES = /* @__PURE__ */ new Set(["!", "if", "then", "elif", "else", "do", "while", "until", "coproc", "{"]);
+  var DESTRUCTIVE_WRAPPER_NAMES = /* @__PURE__ */ new Set(["env", "command", "exec", "nohup", "setsid", "time", "nice", "timeout", "xargs", "builtin"]);
+  var DESTRUCTIVE_WRAPPER_VALUE_FLAGS = {
+    env: /* @__PURE__ */ new Set(["-u", "--unset", "-C", "--chdir"]),
+    exec: /* @__PURE__ */ new Set(["-a"]),
+    time: /* @__PURE__ */ new Set(["-o", "-f", "--output", "--format"]),
+    nice: /* @__PURE__ */ new Set(["-n", "--adjustment"]),
+    timeout: /* @__PURE__ */ new Set(["-k", "--kill-after", "-s", "--signal"]),
+    xargs: /* @__PURE__ */ new Set(["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--eof", "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars"])
+  };
+  var STANDALONE_REDIR_RE2 = /^(?:\d+)?(?:>>?|<<?|<>|>&|<&|&>>?)$/;
+  var INLINE_REDIR_RE2 = /^(?:\d+)?(?:>>?|<<?|<>|>&|<&|&>>?).+$/;
+  var GIT_EXEC_CONFIG_KEY_RE = /^(?:core\.(?:pager|editor|sshcommand|fsmonitor|hookspath|askpass)|credential\.|diff\.external|filter\.|mergetool\.|difftool\.|sequence\.editor|protocol\.(?:ext\.)?allow)/i;
+  var GIT_RISKY_ENV_RE = /^(?:GIT_ALLOW_PROTOCOL|GIT_SSH_COMMAND|GIT_SSH|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PAGER|GIT_ASKPASS|GIT_EXTERNAL_DIFF|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT)=/i;
+  var GIT_EXEC_CONFIG_WARNING = "may execute arbitrary command via git config";
+  function splitShellSegments(command, shell = "bash") {
+    const segments = [];
+    let current2 = "";
+    let quote;
+    for (let index = 0; index < command.length; index += 1) {
+      const char = command[index];
+      if (quote) {
+        if (shell !== "cmd" && quote === '"' && char === (shell === "powershell" ? "`" : "\\") && index + 1 < command.length) {
+          current2 += char;
+          current2 += command[index + 1];
+          index += 1;
+          continue;
+        }
+        current2 += char;
+        if (char === quote) quote = void 0;
+        continue;
+      }
+      if (char === '"' || shell !== "cmd" && char === "'") {
+        quote = char;
+        current2 += char;
+        continue;
+      }
+      if (shell === "cmd" && char === "^" && index + 1 < command.length) {
+        current2 += char;
+        current2 += command[index + 1];
+        index += 1;
+        continue;
+      }
+      if (shell !== "cmd" && char === (shell === "powershell" ? "`" : "\\") && index + 1 < command.length) {
+        current2 += char;
+        current2 += command[index + 1];
+        index += 1;
+        continue;
+      }
+      if (char === "&") {
+        const prev = current2[current2.length - 1];
+        if (prev === ">" || prev === "<" || command[index + 1] === ">") {
+          current2 += char;
+          continue;
+        }
+        if (command[index + 1] === "&") index += 1;
+        segments.push(current2);
+        current2 = "";
+        continue;
+      }
+      if (char === "|" || char === "\n" || char === "(" || char === ")" || shell !== "cmd" && char === ";" || shell === "powershell" && (char === "{" || char === "}")) {
+        if (char === "|" && command[index + 1] === "|") index += 1;
+        segments.push(current2);
+        current2 = "";
+        continue;
+      }
+      current2 += char;
+    }
+    segments.push(current2);
+    return segments.map((part) => part.trim()).filter(Boolean);
+  }
+  function splitShellWords(segment, shell = "bash") {
+    const words = [];
+    let current2 = "";
+    let hasWord = false;
+    let quote;
+    for (let index = 0; index < segment.length; index += 1) {
+      const char = segment[index];
+      if (quote) {
+        if (char === quote) {
+          quote = void 0;
+        } else if (shell !== "cmd" && quote === '"' && char === (shell === "powershell" ? "`" : "\\") && index + 1 < segment.length) {
+          current2 += segment[index + 1];
+          index += 1;
+        } else {
+          current2 += char;
+        }
+        continue;
+      }
+      if (char === '"' || shell !== "cmd" && char === "'") {
+        quote = char;
+        hasWord = true;
+        continue;
+      }
+      if (shell === "cmd" && char === "^") {
+        if (index + 1 >= segment.length) return void 0;
+        current2 += segment[index + 1];
+        hasWord = true;
+        index += 1;
+        continue;
+      }
+      if (shell !== "cmd" && char === (shell === "powershell" ? "`" : "\\")) {
+        if (index + 1 >= segment.length) return void 0;
+        current2 += segment[index + 1];
+        hasWord = true;
+        index += 1;
+        continue;
+      }
+      if (/\s/.test(char)) {
+        if (hasWord) {
+          words.push(current2);
+          current2 = "";
+          hasWord = false;
+        }
+        continue;
+      }
+      current2 += char;
+      hasWord = true;
+    }
+    if (quote) return void 0;
+    if (hasWord) words.push(current2);
+    return words;
+  }
+  function stripLeadingPowerShellPrefixes(words) {
+    let i2 = 0;
+    while (i2 < words.length) {
+      const w = words[i2];
+      if (w === "." || w === "&" || w === "2>&1") {
+        i2 += 1;
+        continue;
+      }
+      break;
+    }
+    return words.slice(i2);
+  }
+  function isSimplePowerShellCommand(command, segments) {
+    if (command.includes("$(") || command.includes("`") || command.includes("<#")) return false;
+    let quote;
+    for (let i2 = 0; i2 < command.length; i2 += 1) {
+      const ch = command[i2];
+      if (quote) {
+        if (ch === quote) quote = void 0;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === "#" || ch === "@" || ch === "[" || ch === "]" || ch === "<") return false;
+      if (ch === ">") {
+        const isStderrMerge = i2 > 0 && command[i2 - 1] === "2" && (i2 < 2 || /[\s;|&({]/.test(command[i2 - 2])) && command.slice(i2, i2 + 3) === ">&1" && (i2 + 3 >= command.length || /[\s;|&)}]/.test(command[i2 + 3]));
+        if (!isStderrMerge) return false;
+        continue;
+      }
+      if (ch === "$") {
+        if (command[i2 + 1] === "?" && (i2 + 2 >= command.length || !/[A-Za-z0-9_]/.test(command[i2 + 2]))) {
+          i2 += 1;
+          continue;
+        }
+        if (/^\$LASTEXITCODE(?![A-Za-z0-9_])/i.test(command.slice(i2))) {
+          i2 += "$LASTEXITCODE".length - 1;
+          continue;
+        }
+        return false;
+      }
+      if (ch === "=") {
+        if (i2 === 0 || !/[A-Za-z0-9_.-]/.test(command[i2 - 1])) return false;
+      }
+    }
+    if (quote) return false;
+    return segments.every((segment) => {
+      const rawWords = splitShellWords(segment, "powershell");
+      if (!rawWords?.length) return false;
+      const words = stripLeadingPowerShellPrefixes(rawWords);
+      if (!words.length) return false;
+      if (words.length === 1 && /^(?:if|else)$/i.test(words[0])) return true;
+      if (words.length === 1 && words[0] === "$?") return true;
+      if (words.length === 3 && /^\$LASTEXITCODE$/i.test(words[0]) && /^-(?:eq|ne|gt|ge|lt|le)$/i.test(words[1]) && /^-?\d+$/.test(words[2])) {
+        return true;
+      }
+      if (/^exit$/i.test(words[0]) && (words.length === 1 || words.length === 2 && /^(?:-?\d+|\$LASTEXITCODE)$/i.test(words[1]))) {
+        return true;
+      }
+      const head = words[0];
+      return !!head && /^[A-Za-z0-9_.\\/][A-Za-z0-9_.\\/:-]*$/.test(head) && !/^(?:return|throw|exit|if|elseif|else|switch|foreach|for|while|do|until|try|catch|finally|function|filter|class|begin|process|end|trap|data|using|workflow|configuration|break|continue|inlinescript|parallel|sequence)$/i.test(head);
+    });
+  }
+  function decodeCmdCaretsInWord(word) {
+    let out = "";
+    for (let i2 = 0; i2 < word.length; i2 += 1) {
+      if (word[i2] === "^" && i2 + 1 < word.length) {
+        out += word[i2 + 1];
+        i2 += 1;
+        continue;
+      }
+      out += word[i2];
+    }
+    return out;
+  }
+  function unwrapCmdControlWords(rawWords) {
+    let words = rawWords;
+    let i2 = 0;
+    while (i2 < words.length) {
+      const stripped = words[i2].startsWith("@") ? words[i2].slice(1) : words[i2];
+      if (!stripped) {
+        i2 += 1;
+        continue;
+      }
+      const head = executableName(stripped);
+      if (head === "call") {
+        words = words.slice(i2 + 1).map(decodeCmdCaretsInWord);
+        i2 = 0;
+        continue;
+      }
+      if (head === "do" || head === "else") {
+        i2 += 1;
+        continue;
+      }
+      if (head === "if") {
+        let j = i2 + 1;
+        if (words[j]?.toLowerCase() === "/i") j += 1;
+        if (words[j]?.toLowerCase() === "not") j += 1;
+        const cond = words[j]?.toLowerCase();
+        if (cond === "exist" || cond === "defined" || cond === "errorlevel") {
+          i2 = j + 2;
+          continue;
+        }
+        if (j + 2 < words.length && (words[j + 1] === "==" || CMD_IF_COMPARE_OPS.has(words[j + 1].toLowerCase()))) {
+          i2 = j + 3;
+          continue;
+        }
+        if (j < words.length && words[j].includes("==")) {
+          i2 = j + 1;
+          continue;
+        }
+        return { words: words.slice(i2), opaque: true };
+      }
+      if (head === "for") {
+        const doIdx = words.findIndex((w, idx) => idx > i2 && w.toLowerCase() === "do");
+        if (doIdx >= 0 && doIdx + 1 < words.length) {
+          i2 = doIdx + 1;
+          continue;
+        }
+        return { words: words.slice(i2), opaque: true };
+      }
+      if (head === "start") {
+        return { words: words.slice(i2), opaque: true };
+      }
+      return { words: [stripped, ...words.slice(i2 + 1)], opaque: false };
+    }
+    return { words: [], opaque: false };
+  }
+  function unwrapSegmentCommandWords(words, shell) {
+    if (shell === "cmd") return unwrapCmdControlWords(words);
+    let index = 0;
+    while (index < words.length) {
+      const word = words[index];
+      const lower = word.toLowerCase();
+      if (DESTRUCTIVE_CONTROL_PREFIXES.has(lower) || shell === "powershell" && (word === "." || word === "&")) {
+        index += 1;
+        continue;
+      }
+      if (STANDALONE_REDIR_RE2.test(word)) {
+        index += 2;
+        continue;
+      }
+      if (INLINE_REDIR_RE2.test(word) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+        index += 1;
+        continue;
+      }
+      const program = executableName(word);
+      if (program === "eval") return { words: words.slice(index), opaque: true };
+      if (DESTRUCTIVE_WRAPPER_NAMES.has(program)) {
+        const valueFlags = DESTRUCTIVE_WRAPPER_VALUE_FLAGS[program];
+        index += 1;
+        while (index < words.length) {
+          const arg = words[index];
+          if (arg === "--") {
+            index += 1;
+            break;
+          }
+          if (program === "env") {
+            if (arg === "-S" || arg === "--split-string" || arg.startsWith("-S") || arg.startsWith("--split-string=")) {
+              return { words: words.slice(index), opaque: true };
+            }
+            if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) {
+              index += 1;
+              continue;
+            }
+          }
+          if (valueFlags?.has(arg)) {
+            index += 2;
+            continue;
+          }
+          if (arg.startsWith("-")) {
+            index += 1;
+            continue;
+          }
+          break;
+        }
+        if (program === "timeout") index += 1;
+        continue;
+      }
+      return { words: words.slice(index), opaque: false };
+    }
+    return { words: [], opaque: false };
+  }
+  function isRiskyGitConfigEntry(entry) {
+    if (!entry) return true;
+    const eq = entry.indexOf("=");
+    const key = eq >= 0 ? entry.slice(0, eq) : entry;
+    const val = eq >= 0 ? entry.slice(eq + 1) : "";
+    if (GIT_EXEC_CONFIG_KEY_RE.test(key)) return true;
+    if (val.startsWith("!") || /\s/.test(val)) return true;
+    if (/^alias\./i.test(key) && (!val || GIT_DESTRUCTIVE_SUBCOMMANDS.has(val.toLowerCase()))) return true;
+    return false;
+  }
+  function stripRedirectionTokens(words) {
+    const out = [];
+    for (let i2 = 0; i2 < words.length; i2 += 1) {
+      const w = words[i2];
+      if (STANDALONE_REDIR_RE2.test(w)) {
+        i2 += 1;
+        continue;
+      }
+      if (INLINE_REDIR_RE2.test(w)) continue;
+      out.push(w);
+    }
+    return out;
+  }
+  function normalizeGitCommandForDestructiveCheck(rawCmdWords) {
+    const cmdWords = stripRedirectionTokens(rawCmdWords);
+    let i2 = 1;
+    while (i2 < cmdWords.length) {
+      const w = cmdWords[i2];
+      if (w === "--config-env" || w.startsWith("--config-env=")) return { riskyConfig: true };
+      if (w === "-c") {
+        const val = cmdWords[i2 + 1] ?? "";
+        if (isRiskyGitConfigEntry(val)) return { riskyConfig: true };
+        i2 += 2;
+        continue;
+      }
+      if (w.startsWith("-c") && w.length > 2) {
+        if (isRiskyGitConfigEntry(w.slice(2))) return { riskyConfig: true };
+        i2 += 1;
+        continue;
+      }
+      if (GIT_GLOBAL_VALUE_FLAGS.has(w)) {
+        i2 += 2;
+        continue;
+      }
+      if (w.startsWith("-")) {
+        i2 += 1;
+        continue;
+      }
+      break;
+    }
+    const sub = cmdWords[i2]?.toLowerCase();
+    if (!sub) return { riskyConfig: false };
+    const out = ["git", sub];
+    for (let j = i2 + 1; j < cmdWords.length; j += 1) {
+      const arg = cmdWords[j];
+      if (sub === "commit" || sub === "merge") {
+        if (GIT_MSG_VALUE_FLAGS.has(arg) || /^-[a-zA-Z]*[mF]$/.test(arg)) {
+          j += 1;
+          continue;
+        }
+        if (/^(?:--(?:message|file|author)=|-m.+|-F.+)/.test(arg)) continue;
+      }
+      if (/^ext::/i.test(arg)) return { riskyConfig: true };
+      out.push(arg);
+    }
+    if (!GIT_DESTRUCTIVE_SUBCOMMANDS.has(sub)) return { riskyConfig: false };
+    return { normalized: out.join(" "), riskyConfig: false };
+  }
+  function hasDynamicOrBraceSyntax(command, shell) {
+    if (command.includes("$(") || command.includes("`") || command.includes("${") || /(?:^|[^<])<<(?!<)/.test(command)) {
+      return true;
+    }
+    if (shell === "powershell") return false;
+    let quote;
+    for (let i2 = 0; i2 < command.length; i2 += 1) {
+      const ch = command[i2];
+      if (quote) {
+        if (shell !== "cmd" && quote === '"' && ch === "\\" && i2 + 1 < command.length) {
+          i2 += 1;
+          continue;
+        }
+        if (ch === quote) quote = void 0;
+        continue;
+      }
+      if (ch === '"' || shell !== "cmd" && ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (shell === "cmd" && ch === "^" && i2 + 1 < command.length) {
+        i2 += 1;
+        continue;
+      }
+      if (shell !== "cmd" && ch === "\\" && i2 + 1 < command.length) {
+        i2 += 1;
+        continue;
+      }
+      if (ch === "{" && i2 + 1 < command.length && !/\s/.test(command[i2 + 1])) return true;
+    }
+    return Boolean(quote);
+  }
+  function matchDestructivePatterns(inspectedCommand, shell, patterns, gitConfigClass) {
+    const hits = [];
+    const scanTextAgainstPatterns = (text) => {
+      for (const entry of patterns) {
+        if (entry.pattern.test(text)) {
+          hits.push({ warning: entry.warning, commandClass: entry.commandClass });
+        }
+      }
+    };
+    if (hasDynamicOrBraceSyntax(inspectedCommand, shell)) {
+      scanTextAgainstPatterns(inspectedCommand);
+      return hits;
+    }
+    const segments = splitShellSegments(inspectedCommand, shell);
+    const tokenized = [];
+    for (const segment of segments) {
+      const words = splitShellWords(segment, shell);
+      if (!words) {
+        scanTextAgainstPatterns(segment);
+        continue;
+      }
+      const unwrapped = unwrapSegmentCommandWords(words, shell);
+      if (unwrapped.opaque) {
+        scanTextAgainstPatterns(segment);
+        scanTextAgainstPatterns(unwrapped.words.join(" "));
+        continue;
+      }
+      const cmdWords = unwrapped.words;
+      const rawNormalized = words.join(" ");
+      const head = cmdWords[0] ? executableName(cmdWords[0]) : "";
+      if (head === "git") {
+        const hasRiskyGitEnv = words.some((w) => GIT_RISKY_ENV_RE.test(w));
+        const gitCheck = normalizeGitCommandForDestructiveCheck(cmdWords);
+        if (hasRiskyGitEnv || gitCheck.riskyConfig) {
+          hits.push({ warning: GIT_EXEC_CONFIG_WARNING, commandClass: gitConfigClass });
+          scanTextAgainstPatterns(segment);
+          continue;
+        }
+        tokenized.push({ segment, rawNormalized, head, normalizedLine: gitCheck.normalized });
+      } else {
+        tokenized.push({
+          segment,
+          rawNormalized,
+          head,
+          normalizedLine: head ? stripRedirectionTokens([head, ...cmdWords.slice(1)]).join(" ") : void 0
+        });
+      }
+    }
+    const allHeadsNonSql = tokenized.every((t) => !t.head || NON_SQL_TEXT_HEADS.has(t.head));
+    for (const { segment, rawNormalized, head, normalizedLine } of tokenized) {
+      for (const entry of patterns) {
+        if (entry.heads) {
+          if (!head || !entry.heads.has(head) || !normalizedLine) continue;
+          if (entry.pattern.test(normalizedLine)) {
+            hits.push({ warning: entry.warning, commandClass: entry.commandClass });
+          }
+        } else if (!allHeadsNonSql && (entry.pattern.test(segment) || entry.pattern.test(rawNormalized))) {
+          hits.push({ warning: entry.warning, commandClass: entry.commandClass });
+        }
+      }
+    }
+    return hits;
+  }
+  function hasCmdFilesystemWriteHead(command) {
+    for (const segment of splitShellSegments(command, "cmd")) {
+      const words = splitShellWords(segment, "cmd");
+      if (!words) {
+        if (/(?<![\w.-])\b(copy|xcopy|robocopy|move|mkdir|md|ren|rename)\b/i.test(segment)) return true;
+        continue;
+      }
+      const unwrapped = unwrapCmdControlWords(words);
+      if (unwrapped.opaque) {
+        if (unwrapped.words.some((w) => CMD_WRITE_HEADS.has(executableName(w.startsWith("@") ? w.slice(1) : w)))) {
+          return true;
+        }
+        continue;
+      }
+      const head = unwrapped.words[0] ? executableName(unwrapped.words[0]) : "";
+      if (CMD_WRITE_HEADS.has(head)) return true;
+    }
+    return false;
+  }
+
   // ../../packages/shared-headless-capabilities/src/bash-policy.ts
+  var GIT_HEAD = /* @__PURE__ */ new Set(["git"]);
+  var PRIV_HEADS = /* @__PURE__ */ new Set(["sudo", "su", "chmod", "chown"]);
+  var KUBECTL_HEAD = /* @__PURE__ */ new Set(["kubectl"]);
+  var TERRAFORM_HEAD = /* @__PURE__ */ new Set(["terraform"]);
+  var CMD_DEL_HEADS = /* @__PURE__ */ new Set(["del", "erase"]);
+  var CMD_RMDIR_HEADS = /* @__PURE__ */ new Set(["rmdir", "rd"]);
+  var CMD_FORMAT_HEAD = /* @__PURE__ */ new Set(["format"]);
+  var CMD_ACL_HEADS = /* @__PURE__ */ new Set(["takeown", "icacls"]);
   var DESTRUCTIVE_PATTERNS = [
-    { pattern: /\bgit\s+reset\s+--hard\b/, warning: "may discard uncommitted changes", commandClass: "git_destructive" },
-    { pattern: /\bgit\s+push\b[^;&|\n]*[ \t](--force|--force-with-lease|-f)\b/, warning: "may overwrite remote history", commandClass: "git_destructive" },
-    { pattern: /\bgit\s+clean\b(?![^;&|\n]*(?:-[a-zA-Z]*n|--dry-run))[^;&|\n]*-[a-zA-Z]*f/, warning: "may permanently delete untracked files", commandClass: "git_destructive" },
-    { pattern: /\bgit\s+(checkout|restore)\s+(--\s+)?\.[ \t]*($|[;&|\n])/, warning: "may discard all working tree changes", commandClass: "git_destructive" },
-    { pattern: /\bgit\s+stash[ \t]+(drop|clear)\b/, warning: "may permanently remove stashed changes", commandClass: "git_destructive" },
-    { pattern: /\bgit\s+branch\s+(-D[ \t]|--delete\s+--force|--force\s+--delete)\b/, warning: "may force-delete a branch", commandClass: "git_destructive" },
-    { pattern: /\bgit\s+(commit|push|merge)\b[^;&|\n]*--no-verify\b/, warning: "may skip safety hooks", commandClass: "git_destructive" },
+    { pattern: /\bgit\s+reset\b[^;&|\n]*[ \t]--hard\b/, warning: "may discard uncommitted changes", commandClass: "git_destructive", heads: GIT_HEAD },
+    { pattern: /\bgit\s+push\b[^;&|\n]*[ \t](--force|--force-with-lease|-f)\b/, warning: "may overwrite remote history", commandClass: "git_destructive", heads: GIT_HEAD },
+    { pattern: /\bgit\s+clean\b(?![^;&|\n]*[ \t](?:-[a-zA-Z]*n|--dry-run)(?:[ \t]|$))[^;&|\n]*[ \t]-[a-zA-Z]*f/, warning: "may permanently delete untracked files", commandClass: "git_destructive", heads: GIT_HEAD },
+    { pattern: /\bgit\s+(checkout|restore)\s+(--\s+)?\.[ \t]*($|[;&|\n])/, warning: "may discard all working tree changes", commandClass: "git_destructive", heads: GIT_HEAD },
+    { pattern: /\bgit\s+stash[ \t]+(drop|clear)\b/, warning: "may permanently remove stashed changes", commandClass: "git_destructive", heads: GIT_HEAD },
+    { pattern: /\bgit\s+branch\s+(-D[ \t]|--delete\s+--force|--force\s+--delete)\b/, warning: "may force-delete a branch", commandClass: "git_destructive", heads: GIT_HEAD },
+    { pattern: /\bgit\s+(commit|push|merge)\b[^;&|\n]*--no-verify\b/, warning: "may skip safety hooks", commandClass: "git_destructive", heads: GIT_HEAD },
     // `rm -rf` is NOT in this regex list: raw-text matching both missed split
     // flags (`rm -r -f`) and false-positived on quoted literals mentioning
     // `rm -rf` (grep patterns, echo, docs). It is detected semantically by
     // containsRecursiveForceRemove in classifyShellCommand instead.
-    { pattern: /\bsudo\b|\bsu\s+-|\bchmod\s+777\b|\bchown\s+-R\b/, warning: "may require elevated privileges or weaken permissions", commandClass: "privilege_escalation" },
+    { pattern: /\bsudo\b|\bsu\s+-|\bchmod\s+777\b|\bchown\s+-R\b/, warning: "may require elevated privileges or weaken permissions", commandClass: "privilege_escalation", heads: PRIV_HEADS },
     { pattern: /\b(DROP|TRUNCATE)\s+(TABLE|DATABASE|SCHEMA)\b/i, warning: "may drop or truncate database objects", commandClass: "infra_destructive" },
     { pattern: /\bDELETE\s+FROM\s+\w+[ \t]*(;|"|'|\n|$)/i, warning: "may delete all rows from a database table", commandClass: "infra_destructive" },
-    { pattern: /\bkubectl\s+delete\b/, warning: "may delete Kubernetes resources", commandClass: "infra_destructive" },
-    { pattern: /\bterraform\s+destroy\b/, warning: "may destroy Terraform infrastructure", commandClass: "infra_destructive" }
+    { pattern: /\bkubectl\s+delete\b/, warning: "may delete Kubernetes resources", commandClass: "infra_destructive", heads: KUBECTL_HEAD },
+    { pattern: /\bterraform\s+destroy\b/, warning: "may destroy Terraform infrastructure", commandClass: "infra_destructive", heads: TERRAFORM_HEAD }
   ];
   var RM_FORCE_RECURSIVE_WARNING = "may recursively force-remove files";
   var RM_RECURSIVE_WARNING = "may recursively remove files";
@@ -29953,28 +30553,70 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
     // parameter matcher below accepts any unambiguous-style abbreviation,
     // not just the full spellings.
     { pattern: buildPowerShellRemoveItemPattern(), warning: "may recursively or forcefully remove files", commandClass: "filesystem_write" },
-    { pattern: /\b(?:Remove-Item|ri|rm|rmdir|del|erase|rd)\b[^;\n|]*(?:HKLM:|HKCU:|Registry::)/i, warning: "may remove registry entries", commandClass: "infra_destructive" },
+    { pattern: /(?<![\w.-])\b(?:Remove-Item|ri|rm|rmdir|del|erase|rd)\b[^;\n|]*(?:HKLM:|HKCU:|Registry::)/i, warning: "may remove registry entries", commandClass: "infra_destructive" },
     // These write aliases are not all destructive in the recursive-delete sense,
     // but they can overwrite or create arbitrary files. Keep them behind the
     // same explicit shell confirmation boundary as other PowerShell writes.
-    { pattern: /\b(?:Set-Content|sc|set|Add-Content|ac|add|New-Item|ni|md|mkdir|Copy-Item|cpi|cp|copy|Move-Item|mi|mv|move|Rename-Item|rni|ren)\b/i, warning: "may write or overwrite files", commandClass: "filesystem_write" },
+    // Note: `add` is NOT a PowerShell alias (`Add-Content` is `ac`) and `set`
+    // is `Set-Variable` (`Set-Content` is `sc`); `(?<![\w.-])` prevents
+    // matching file extensions like `README.md` or hyphenated flags.
+    { pattern: /(?<![\w.-])\b(?:Set-Content|sc|Add-Content|ac|Out-File|Clear-Content|clc|Tee-Object|tee|Export-Csv|Export-Clixml|New-Item|ni|md|mkdir|Copy-Item|cpi|cp|copy|Move-Item|mi|mv|move|Rename-Item|rni|ren)\b/i, warning: "may write or overwrite files", commandClass: "filesystem_write" },
     { pattern: /\b(Set-ExecutionPolicy|Start-Process\b[^;\n|]*-Verb\s+RunAs)\b/i, warning: "may change execution policy or request elevation", commandClass: "privilege_escalation" },
     { pattern: /\b(Stop-Computer|Restart-Computer)\b/i, warning: "may stop or restart the machine", commandClass: "infra_destructive" },
     { pattern: /(^|[;|&\n])\s*(?:Invoke-Expression|iex)\b/i, warning: "evaluates a dynamically constructed string as code", commandClass: "privilege_escalation" },
-    { pattern: /\bgit\s+reset\s+--hard\b/i, warning: "may discard uncommitted changes", commandClass: "git_destructive" },
+    { pattern: /\bgit\s+reset\b[^;&|\n]*[ \t]--hard\b/i, warning: "may discard uncommitted changes", commandClass: "git_destructive" },
     { pattern: /\bgit\s+push\b[^;&|\n]*[ \t](--force|--force-with-lease|-f)\b/i, warning: "may overwrite remote history", commandClass: "git_destructive" }
   ];
   var CMD_DESTRUCTIVE_PATTERNS = [
-    { pattern: /\b(del|erase)\b[^&|\n]*(\/s|\/q)/i, warning: "may recursively or quietly delete files", commandClass: "filesystem_write" },
+    { pattern: /\b(del|erase)\b[^&|\n]*(\/s|\/q)/i, warning: "may recursively or quietly delete files", commandClass: "filesystem_write", heads: CMD_DEL_HEADS },
     // `rd` is cmd's documented synonym for rmdir and accepts the same /s /q
     // switches; classifying only `rmdir` let `rd /s /q C:\\anywhere` run as an
     // undetected recursive deletion.
-    { pattern: /\b(?:rmdir|rd)\b[^&|\n]*(\/s|\/q)/i, warning: "may recursively remove directories", commandClass: "filesystem_write" },
-    { pattern: /\bformat\s+[a-z]:/i, warning: "may format a drive", commandClass: "infra_destructive" },
-    { pattern: /\b(takeown|icacls)\b[^&|\n]*(\/grant|\/reset|\/remove)/i, warning: "may alter ownership or permissions", commandClass: "privilege_escalation" },
-    { pattern: /\bgit\s+reset\s+--hard\b/i, warning: "may discard uncommitted changes", commandClass: "git_destructive" },
-    { pattern: /\bgit\s+push\b[^&|\n]*[ \t](--force|--force-with-lease|-f)\b/i, warning: "may overwrite remote history", commandClass: "git_destructive" }
+    { pattern: /\b(?:rmdir|rd)\b[^&|\n]*(\/s|\/q)/i, warning: "may recursively remove directories", commandClass: "filesystem_write", heads: CMD_RMDIR_HEADS },
+    { pattern: /\bformat\s+[a-z]:/i, warning: "may format a drive", commandClass: "infra_destructive", heads: CMD_FORMAT_HEAD },
+    { pattern: /\b(takeown|icacls)\b[^&|\n]*(\/grant|\/reset|\/remove)/i, warning: "may alter ownership or permissions", commandClass: "privilege_escalation", heads: CMD_ACL_HEADS },
+    { pattern: /\bgit\s+reset\b[^&|\n]*[ \t]--hard\b/i, warning: "may discard uncommitted changes", commandClass: "git_destructive", heads: GIT_HEAD },
+    { pattern: /\bgit\s+push\b[^&|\n]*[ \t](--force|--force-with-lease|-f)\b/i, warning: "may overwrite remote history", commandClass: "git_destructive", heads: GIT_HEAD }
   ];
+  function hasPowerShellFileRedirection(command) {
+    let quote;
+    for (let i2 = 0; i2 < command.length; i2 += 1) {
+      const ch = command[i2];
+      if (quote) {
+        if (quote === '"' && ch === "`" && i2 + 1 < command.length) {
+          i2 += 1;
+          continue;
+        }
+        if (quote === "'" && ch === "'" && command[i2 + 1] === "'") {
+          i2 += 1;
+          continue;
+        }
+        if (quote === '"' && ch === '"' && command[i2 + 1] === '"') {
+          i2 += 1;
+          continue;
+        }
+        if (ch === quote) quote = void 0;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === "`" && i2 + 1 < command.length) {
+        i2 += 1;
+        continue;
+      }
+      if (ch === ">") {
+        const next = command[i2 + 1];
+        if (next === "&" && /[0-6]/.test(command[i2 + 2] ?? "")) {
+          i2 += 2;
+          continue;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
   function splitCommand(command) {
     return command.split(/&&|\|\||[;\n]/).map((part) => part.trim()).filter(Boolean);
   }
@@ -29986,90 +30628,9 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
     const recurseg = "-(?:r(?:e(?:c(?:u(?:r(?:s(?:e?)?)?)?)?)?)?)";
     const force = "-(?:f(?:o(?:r(?:c(?:e?)?)?)?)?)";
     return new RegExp(
-      `\\b${removeVerb}\\b[^;\\n|]*(?:${recurseg}|${force})\\b`,
+      `(?<![\\w.-])\\b${removeVerb}\\b[^;\\n|]*(?:${recurseg}|${force})\\b`,
       "i"
     );
-  }
-  function splitShellSegments(command, shell = "bash") {
-    const segments = [];
-    let current2 = "";
-    let quote;
-    for (let index = 0; index < command.length; index += 1) {
-      const char = command[index];
-      if (quote) {
-        if (quote === '"' && char === (shell === "powershell" ? "`" : "\\") && index + 1 < command.length) {
-          current2 += char;
-          current2 += command[index + 1];
-          index += 1;
-          continue;
-        }
-        current2 += char;
-        if (char === quote) quote = void 0;
-        continue;
-      }
-      if (char === "'" || char === '"') {
-        quote = char;
-        current2 += char;
-        continue;
-      }
-      if (char === (shell === "powershell" ? "`" : "\\") && index + 1 < command.length) {
-        current2 += char;
-        current2 += command[index + 1];
-        index += 1;
-        continue;
-      }
-      if (char === "&" || char === "|" || char === ";" || char === "\n" || shell === "powershell" && /[(){}]/.test(char)) {
-        if ((char === "&" || char === "|") && command[index + 1] === char) {
-          index += 1;
-        }
-        segments.push(current2);
-        current2 = "";
-        continue;
-      }
-      current2 += char;
-    }
-    segments.push(current2);
-    return segments.map((part) => part.trim()).filter(Boolean);
-  }
-  function splitShellWords(segment, shell = "bash") {
-    const words = [];
-    let current2 = "";
-    let quote;
-    for (let index = 0; index < segment.length; index += 1) {
-      const char = segment[index];
-      if (quote) {
-        if (char === quote) {
-          quote = void 0;
-        } else if (quote === '"' && char === (shell === "powershell" ? "`" : "\\") && index + 1 < segment.length) {
-          current2 += segment[index + 1];
-          index += 1;
-        } else {
-          current2 += char;
-        }
-        continue;
-      }
-      if (char === "'" || char === '"') {
-        quote = char;
-        continue;
-      }
-      if (char === (shell === "powershell" ? "`" : "\\")) {
-        if (index + 1 >= segment.length) return void 0;
-        current2 += segment[index + 1];
-        index += 1;
-        continue;
-      }
-      if (/\s/.test(char)) {
-        if (current2) {
-          words.push(current2);
-          current2 = "";
-        }
-        continue;
-      }
-      current2 += char;
-    }
-    if (quote) return void 0;
-    if (current2) words.push(current2);
-    return words;
   }
   function normalizePosixPath(input) {
     const absolute = input.startsWith("/");
@@ -30444,13 +31005,13 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
       destructive = true;
     }
     if (shell === "powershell") {
+      if (hasPowerShellFileRedirection(command)) {
+        warnings.push("may write or overwrite files");
+        commandClass = "filesystem_write";
+        destructive = true;
+      }
       const segments = splitShellSegments(command, shell);
-      const simple = !/[$`#@{}()[\]=<>]/.test(command) && segments.every((segment) => {
-        const words2 = splitShellWords(segment, shell);
-        if (!words2?.length) return false;
-        const head = words2[0] === "." ? words2[1] : words2[0];
-        return !!head && /^[A-Za-z0-9_.\\/][A-Za-z0-9_.\\/:-]*$/.test(head) && !/^(?:return|throw|exit|if|elseif|else|switch|foreach|for|while|do|until|try|catch|finally|function|filter|class|begin|process|end|trap|data|using|workflow|configuration|break|continue|inlinescript|parallel|sequence)$/i.test(head);
-      });
+      const simple = isSimplePowerShellCommand(command, segments);
       if (!simple) {
         for (const entry of POWERSHELL_DESTRUCTIVE_PATTERNS) {
           if (!entry.pattern.test(command)) continue;
@@ -30460,8 +31021,7 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
         }
       }
       for (const segment of segments) {
-        const words2 = splitShellWords(segment, shell) ?? segment.split(/\s+/);
-        if (words2[0] === ".") words2.shift();
+        const words2 = stripLeadingPowerShellPrefixes(splitShellWords(segment, shell) ?? segment.split(/\s+/));
         if (!words2[0]) continue;
         words2[0] = executableName(words2[0]);
         for (const entry of POWERSHELL_DESTRUCTIVE_PATTERNS) {
@@ -30474,12 +31034,10 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
         }
       }
     }
-    for (const entry of destructivePatterns) {
-      if (entry.pattern.test(inspectedCommand)) {
-        warnings.push(entry.warning);
-        commandClass = entry.commandClass;
-        destructive = true;
-      }
+    for (const hit of matchDestructivePatterns(inspectedCommand, shell, destructivePatterns, "git_destructive")) {
+      warnings.push(hit.warning);
+      commandClass = hit.commandClass;
+      destructive = true;
     }
     if (destructive) {
       return { commandClass, riskWarnings: [...new Set(warnings)], destructive, requiresPermission: true };
@@ -30491,7 +31049,7 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
       commandClass = "network";
     } else if (shell === "cmd" && /\b(curl|bitsadmin|certutil)\b/.test(normalized)) {
       commandClass = "network";
-    } else if (shell === "cmd" && /\b(copy|xcopy|robocopy|move|mkdir|md|ren|rename)\b/.test(normalized)) {
+    } else if (shell === "cmd" && hasCmdFilesystemWriteHead(inspectedCommand)) {
       commandClass = "filesystem_write";
     } else if (/\b(npm|pnpm|yarn|bun)\s+(install|add|remove|update|ci)\b/.test(normalized)) {
       commandClass = "package_manager";
@@ -30708,7 +31266,7 @@ ${formatSkillsForPrompt(skills ?? [])}`;
     } catch {
     }
   }
-  function createAgentInstance(deps, systemPrompt, tools, model, apiKey, thinkingLevel) {
+  function createAgentInstance(deps, systemPrompt, tools, model, apiKey, thinkingLevel, sessionId) {
     const hooks = { finalizing: false };
     tools = tools.map((tool) => ({ ...tool, execute: async (...args) => {
       if (hooks.softDeadlineAt !== void 0 && Date.now() >= hooks.softDeadlineAt) hooks.finalizing = true;
@@ -30749,7 +31307,8 @@ ${formatSkillsForPrompt(skills ?? [])}`;
         model,
         tools,
         apiKey,
-        thinkingLevel
+        thinkingLevel,
+        ...sessionId ? { sessionId } : {}
       });
       agentRunHooks.set(agent3, hooks);
       agentRuntimeCredentials.set(agent3, { model, apiKey });
@@ -30763,6 +31322,7 @@ ${formatSkillsForPrompt(skills ?? [])}`;
         thinkingLevel
       },
       apiKey,
+      ...sessionId ? { sessionId } : {},
       // Subagent turns are single-purpose report generations: request an
       // explicit output budget (see subagentOutputBudget) instead of leaving
       // it to endpoint defaults that silently truncate long reports.
@@ -30922,6 +31482,7 @@ ${formatSkillsForPrompt(skills ?? [])}`;
     if (stopReason === "aborted" || stopReason === "length") return false;
     const kind = failure2?.classification?.kind;
     if (kind === "user_abort" || kind === "invalid_request" || kind === "context_overflow") return false;
+    if (failure2?.remoteFailure?.quotaExhausted === true) return true;
     if (errorMessage && isDefaultQuotaExhaustedError(errorMessage)) return true;
     if (kind === "auth_config") return true;
     if (failure2?.recovery?.outcome === "exhausted" && (kind === "provider_transient" || kind === "provider_confirmation" || kind === "transient_network")) {
@@ -31016,6 +31577,7 @@ ${formatSkillsForPrompt(skills ?? [])}`;
         summary2 = options.compactSummaryFn ? await options.compactSummaryFn(cleaned, options.model, options.apiKey, controller.signal) : await createCompactionSummary(cleaned, {
           model: options.model,
           apiKey: options.apiKey,
+          ...options.sessionId ? { sessionId: options.sessionId } : {},
           signal: controller.signal
         });
       } catch (summaryError) {
@@ -31162,7 +31724,7 @@ ${formatSkillsForPrompt(skills ?? [])}`;
             throw new Error("No model configured for subagent execution.");
           }
           const priorMessages = task.resumeMode === "report" ? [] : session.agent ? session.agent.state.messages : session.pendingMessages ?? [];
-          const rebuilt = createAgentInstance(deps, buildSubagentSystemPrompt(nextMode, deps.skills), built.tools, built.model, built.apiKey, plan.thinkingLevel);
+          const rebuilt = createAgentInstance(deps, buildSubagentSystemPrompt(nextMode, deps.skills), built.tools, built.model, built.apiKey, plan.thinkingLevel, session.id);
           transplantMessages(rebuilt, priorMessages);
           baseline = priorMessages.length;
           subagent = rebuilt;
@@ -31207,12 +31769,13 @@ ${formatSkillsForPrompt(skills ?? [])}`;
         }
         deps.log(`[Subagent ${task.name}] Plan: ${plan.complexity}/${plan.modelClass}${plan.modelOverride ? `, model=${plan.modelOverrideApplied ? plan.modelOverride : "override failed"}` : ""}, ${tools.length} tools`);
         debugLog(deps, "plan", "SubagentPlan", plan);
-        subagent = createAgentInstance(deps, buildSubagentSystemPrompt(task.mode, deps.skills), tools, model, apiKey, plan.thinkingLevel);
+        const childSessionId = `${task.id}-session-${(++taskIdCounter).toString(36)}`;
+        subagent = createAgentInstance(deps, buildSubagentSystemPrompt(task.mode, deps.skills), tools, model, apiKey, plan.thinkingLevel, childSessionId);
         activeTools = tools;
         activeModel = model;
         activeApiKey = apiKey;
         session = {
-          id: `${task.id}-session-${(++taskIdCounter).toString(36)}`,
+          id: childSessionId,
           name: task.name,
           mode: task.mode,
           priority: task.priority,
@@ -31375,7 +31938,7 @@ ${DELEGATION_REPORT_INSTRUCTION}`;
         if (!compactedOnce && !signal?.aborted && Date.now() < hardDeadlineAt && isSubagentOverflowFailure(subagentFailure, terminalError, terminalStopReason)) {
           compactedOnce = true;
           report({ message: `[${task.name}] Context overflow; compacting history...` });
-          const compacted = await tryCompactSubagentOverflow({ agent: subagent, model: activeModel, apiKey: activeApiKey, signal, hardDeadlineAt, compactSummaryFn: deps.compactSummaryFn });
+          const compacted = await tryCompactSubagentOverflow({ agent: subagent, model: activeModel, apiKey: activeApiKey, sessionId: session?.id, signal, hardDeadlineAt, compactSummaryFn: deps.compactSummaryFn });
           if (compacted.compacted) {
             baseline = compacted.newBaseline;
             runMode = "continue";
@@ -31392,7 +31955,7 @@ ${DELEGATION_REPORT_INSTRUCTION}`;
             modelFallbacksUsed += 1;
             const nextThinking = resolveThinkingSelection(next.model, plan.thinkingLevel).effective;
             subagent.releaseTransport?.();
-            subagent = createAgentInstance(deps, buildSubagentSystemPrompt(task.mode, deps.skills), activeTools, next.model, next.apiKey, nextThinking);
+            subagent = createAgentInstance(deps, buildSubagentSystemPrompt(task.mode, deps.skills), activeTools, next.model, next.apiKey, nextThinking, session?.id);
             activeModel = next.model;
             activeApiKey = next.apiKey;
             session.agent = subagent;
@@ -38846,13 +39409,9 @@ ${tools.map((tool) => buildToolLine(tool, mode)).filter(Boolean).join("\n")}
     const body = isRecord6(response) ? response : {};
     const sources = [];
     collectUrlCitations(body.output, sources);
-    if (typeof body.output_text === "string" && body.output_text.trim()) {
-      return {
-        text: body.output_text.trim(),
-        sources: uniqueSources(sources),
-        results: [makeTextSegment(body.output_text.trim())],
-        actualQueries: [originalQuery]
-      };
+    const sharedText = extractResponsesOutputText(body);
+    if (sharedText) {
+      return { text: sharedText, sources: uniqueSources(sources), results: [makeTextSegment(sharedText)], actualQueries: [originalQuery] };
     }
     const textChunks = [];
     collectOutputText(body.output, textChunks);
@@ -41758,6 +42317,7 @@ Queries tried: ${details.actualQueries.join("; ") || query}` }],
         const summary2 = await createCompactionSummary(sourceMessages, {
           model,
           apiKey,
+          sessionId: context.sessionManager.getActiveSession()?.id,
           signal: context.signal
         });
         return {
@@ -50312,9 +50872,10 @@ ${policy ? `const __piePolicy = ${policy};
     }
     return { scheme, authority, pathname, search, trimmed };
   }
-  var DECIDE_QUOTA_EXHAUSTED_PATTERN = /insufficient[_ ]quota|exceeded[_ ]current[_ ]quota|exceeded your current quota|billing[_ ]hard[_ ]limit|insufficient[_ ]balance|credit balance is too low|\barrearage\b|余额不足/i;
   function isRetryableDeciderHttpStatus(status, body) {
-    if (status === 429 && body && DECIDE_QUOTA_EXHAUSTED_PATTERN.test(body)) return false;
+    if ((status === 429 || status >= 500 && status <= 599) && body && isQuotaOrBillingFailure(body, status)) {
+      return false;
+    }
     if (status === 408 || status === 429) return true;
     return status >= 500 && status <= 599 && status !== 501;
   }
@@ -51410,23 +51971,6 @@ ${optionLines.join("\n")}`);
     }
     const text = deltas.join("").trim() || doneParts.join("\n").trim();
     return { text, completed };
-  }
-  function extractResponsesOutputText(parsed) {
-    if (!parsed) return "";
-    if (typeof parsed.output_text === "string" && parsed.output_text.trim()) {
-      return parsed.output_text.trim();
-    }
-    if (Array.isArray(parsed.output)) {
-      const parts = [];
-      for (const item of parsed.output) {
-        if (!Array.isArray(item.content)) continue;
-        for (const part of item.content) {
-          if (typeof part.text === "string" && part.text.trim()) parts.push(part.text);
-        }
-      }
-      return parts.join("\n").trim();
-    }
-    return "";
   }
   function parseOpenAiResponsesDecision(rawBody, request, fallbackModel) {
     let parsed;
@@ -56703,7 +57247,7 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
       filePlatform: modelDef.filePlatform || profile.filePlatform,
       attachmentPlatform: modelDef.attachmentPlatform || profile.attachmentPlatform,
       headers: profile.headers ? { ...profile.headers, ...modelDef.headers } : modelDef.headers,
-      compat: modelDef.compat || profile.compat,
+      compat: mergeModelCompat(profile.compat, modelDef.compat),
       cacheCapability: modelDef.cacheCapability || profile.cacheCapability,
       webSearch: modelDef.webSearch || profile.webSearch,
       fileCapabilities: modelDef.fileCapabilities || profile.fileCapabilities
@@ -59088,7 +59632,11 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
     const cleaned = dropTrailingFailedAssistant(params.messages);
     if (cleaned.length < 2) return null;
     if (!params.apiKey && !params.summarize) return null;
-    const summary2 = params.summarize ? await params.summarize(cleaned, params.model, params.apiKey ?? "") : await createCompactionSummary(cleaned, { model: params.model, apiKey: params.apiKey ?? "" });
+    const summary2 = params.summarize ? await params.summarize(cleaned, params.model, params.apiKey ?? "") : await createCompactionSummary(cleaned, {
+      model: params.model,
+      apiKey: params.apiKey ?? "",
+      ...params.sessionId ? { sessionId: params.sessionId } : {}
+    });
     if (!summary2.trim()) return null;
     const compacted = buildCompactedHistory(collectRealUserMessages(cleaned), summary2);
     return compacted.length > 0 ? compacted : null;
@@ -59199,6 +59747,7 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
               messages: entry.agent.state.messages,
               model: entry.agent.state.model,
               apiKey: entry.activeTurnApiKey,
+              sessionId: entry.agentId,
               summarize: params.summarizeCompaction
             });
             if (isStale()) {
@@ -59219,7 +59768,8 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
             );
           }
         }
-        if (isDefaultQuotaExhaustedError(finalError) && trySwitchFallbackModel("quota_exhausted")) {
+        const structuredQuotaExhausted = turn.lastErrorMessage?.role === "assistant" && turn.lastErrorMessage.remoteFailure?.quotaExhausted === true;
+        if ((structuredQuotaExhausted || isDefaultQuotaExhaustedError(finalError)) && trySwitchFallbackModel("quota_exhausted")) {
           runAttempt();
           return;
         }
@@ -59261,6 +59811,7 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
         messages: entry.agent.state.messages,
         model: entry.agent.state.model,
         apiKey: entry.activeTurnApiKey,
+        sessionId: entry.agentId,
         summarize: params.summarizeCompaction
       }).then((compacted) => {
         clearFlightIfCurrent();
@@ -61444,6 +61995,7 @@ Supported levels for ${model.provider}/${model.id}: ${supported.join(", ")}`
               model,
               apiKey: apiKey ?? "",
               systemPrompt: host.agent.state.systemPrompt,
+              ...host.agent.sessionId ? { sessionId: host.agent.sessionId } : {},
               ...customInstructions ? { customInstructions } : {}
             })
           );
@@ -61994,7 +62546,7 @@ ${initialAgentsFile}`
       createRuntimeTools: () => options.getRuntimeTools().filter(
         (tool) => tool.name !== "spawn_subagents_parallel" && tool.name !== "search_context"
       ),
-      createAgent: ({ systemPrompt, model, tools, apiKey, thinkingLevel, streamFn }) => new Agent({
+      createAgent: ({ systemPrompt, model, tools, apiKey, thinkingLevel, streamFn, sessionId }) => new Agent({
         initialState: {
           systemPrompt,
           model,
@@ -62002,6 +62554,7 @@ ${initialAgentsFile}`
           thinkingLevel
         },
         apiKey,
+        ...sessionId ? { sessionId } : {},
         streamFn
       }),
       log: (message) => options.trace.noteRuntimeEvent("subagent_log", { message }),

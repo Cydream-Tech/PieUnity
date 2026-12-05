@@ -201,8 +201,8 @@ namespace Pie.Editor
             EditorGUILayout.LabelField("Base URL", GUILayout.Width(60));
             var newBaseUrl = EditorGUILayout.TextField(_baseUrl);
             if (newBaseUrl != _baseUrl) { _baseUrl = newBaseUrl; EditorPrefs.SetString(PREF_BASE_URL, _baseUrl); PushSettings(); }
-            var protoLabels = new[] { "Auto (Profile)", "OpenAI Chat", "OpenAI Responses", "Anthropic" };
-            var protoValues = new[] { "auto", "openai-completions", "openai-responses", "anthropic-messages" };
+            var protoLabels = new[] { "Auto (Profile)", "OpenAI Responses", "OpenAI Chat", "Anthropic" };
+            var protoValues = new[] { "auto", "openai-responses", "openai-completions", "anthropic-messages" };
             var protoIndex = Math.Max(0, Array.IndexOf(protoValues, _apiProtocol));
             var newProtoIndex = EditorGUILayout.Popup(protoIndex, protoLabels, GUILayout.Width(130));
             if (newProtoIndex != protoIndex) { _apiProtocol = protoValues[newProtoIndex]; EditorPrefs.SetString(PREF_API_PROTOCOL, _apiProtocol); PushSettings(); }
