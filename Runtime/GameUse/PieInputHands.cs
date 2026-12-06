@@ -21,7 +21,7 @@ namespace Pie.GameUse
     /// dev RPC host as game_use.input.*. Compiled only when the Input System
     /// package is present (ENABLE_INPUT_SYSTEM).
     /// </summary>
-    public static class PieInputHands
+    public static partial class PieInputHands
     {
         private static readonly HashSet<Key> Held = new HashSet<Key>();
         // One entry per Update tick: a key state change, or a frame marker
@@ -52,6 +52,69 @@ namespace Pie.GameUse
         private static bool _acquiring, _releaseRequested, _releasing;
         private static ushort _mouseButtons;
         private static Vector2 _mouseDelta;
+        private static Vector2 _mousePosition;
+        private static bool _hasMousePosition;
+        private static Vector2 _mouseScroll;
+        private sealed class MouseActionJob
+        {
+            public readonly long Id;
+            public bool Canceled;
+            public bool Pressed;
+            public string Status = "pending";
+            public MouseActionJob(long id) { Id = id; }
+        }
+
+        private struct PendingMouseStep
+        {
+            public int? Button;
+            public bool Down;
+            public Vector2? Pos;
+            public Vector2? ScrollDelta;
+            public bool ForScroll;
+            public MouseActionJob Job;
+            public string ExpectedRef;
+            public bool IsTerminalStep;
+        }
+
+        private const int MaxLiveMouseJobs = 64;
+        private const int MaxCompletedMouseOutcomes = 64;
+        private static readonly Queue<PendingMouseStep> PendingMouse = new Queue<PendingMouseStep>();
+        // Live queued jobs stay in LiveMouseJobs until their final step drains from PendingMouse,
+        // completely separated from the bounded historical CompletedMouseOutcomes cache so eviction
+        // can NEVER resurrect a canceled queued action or drop an active receipt.
+        private static readonly Dictionary<long, MouseActionJob> LiveMouseJobs = new Dictionary<long, MouseActionJob>();
+        private static readonly Dictionary<long, string> CompletedMouseOutcomes = new Dictionary<long, string>();
+        private static long _nextMouseActionId;
+
+        private static void ArchiveCompletedMouseJob(MouseActionJob job, string terminalStatus)
+        {
+            if (job == null) return;
+            job.Status = terminalStatus;
+            LiveMouseJobs.Remove(job.Id);
+            if (CompletedMouseOutcomes.Count >= MaxCompletedMouseOutcomes && !CompletedMouseOutcomes.ContainsKey(job.Id))
+            {
+                long oldest = long.MaxValue;
+                foreach (var k in CompletedMouseOutcomes.Keys) if (k < oldest) oldest = k;
+                if (oldest != long.MaxValue) CompletedMouseOutcomes.Remove(oldest);
+            }
+            CompletedMouseOutcomes[job.Id] = terminalStatus;
+        }
+
+        private static void FailAllPendingMouseActions(string reason)
+        {
+            if (LiveMouseJobs.Count > 0)
+            {
+                var snapshot = new List<MouseActionJob>(LiveMouseJobs.Values);
+                for (int i = 0; i < snapshot.Count; i++)
+                {
+                    var job = snapshot[i];
+                    job.Canceled = true;
+                    job.Pressed = false;
+                    ArchiveCompletedMouseJob(job, job.Status == "pending" ? ("failed:" + reason) : job.Status);
+                }
+            }
+            PendingMouse.Clear();
+        }
         private static bool _mouseQueued;
         // Only legacy input writes into the current (non-owned) devices. Remember
         // where a down-edge was sent so shutdown can queue the matching up, even
@@ -68,7 +131,9 @@ namespace Pie.GameUse
             Debug.LogWarning($"[Pie.GameUse] PieInputHands.{method} called without an owned input lease (deprecated compatibility path). Prefer BeginOwnedInput/EndOwnedInput via ctx.gameUse.playWithHarness and explicit key bindings.");
         }
 
-        internal static bool HasOwnedInput => _session != null && !_acquiring && !_releasing && _cleanupError == null;
+        private static long _leaseGeneration;
+        internal static bool HasOwnedInput => _session != null && !_acquiring && !_releasing && !_releaseRequested && _cleanupError == null && Time.realtimeSinceStartupAsDouble < _episodeDeadline;
+        internal static long ActiveLeaseGeneration => HasOwnedInput ? _leaseGeneration : 0;
         private static string Disabled() => Json(false, "GameUse disabled");
         internal static string StopInput()
         {
@@ -79,6 +144,7 @@ namespace Pie.GameUse
                     InputSystem.QueueStateEvent(_legacyDownKeyboard, new KeyboardState());
                 if (_legacyDownMouse != null && _legacyDownMouse.added && _legacyDownMouse.enabled)
                     InputSystem.QueueStateEvent(_legacyDownMouse, new MouseState { position = _legacyDownMouse.position.ReadValue() });
+                StopLegacyExtendedDevices();
                 ClearInputState();
                 RetireDriver();
             }
@@ -92,8 +158,8 @@ namespace Pie.GameUse
             if (string.IsNullOrEmpty(owner) || double.IsNaN(seconds) || double.IsInfinity(seconds) || seconds <= 0) return Json(false, "invalid owner or lease");
             if (_session != null || _cleanupError != null) return Json(false, "input occupied or restoration failed");
             if (_activeEpisodeFrames > 0 || Time.realtimeSinceStartupAsDouble < _episodeDeadline
-                || Pending.Count > 0 || Held.Count > 0 || _axisQueued || _axis.sqrMagnitude > 0
-                || _mouseQueued || _mouseButtons != 0 || _lastEmittedDown || _releaseQueued)
+                || Pending.Count > 0 || PendingMouse.Count > 0 || Held.Count > 0 || _axisQueued || _axis.sqrMagnitude > 0
+                || _mouseQueued || _mouseButtons != 0 || _mouseScroll.sqrMagnitude > 0 || _lastEmittedDown || _releaseQueued || HasPendingExtendedInput)
                 return Json(false, "legacy input still active");
             EnsureDriver();
             _owner = owner;
@@ -120,6 +186,7 @@ namespace Pie.GameUse
             }
             _activeEpisodeFrames = 0;
             _episodeDeadline = Time.realtimeSinceStartupAsDouble + seconds;
+            _leaseGeneration++;
             return Json(true, null);
         }
 
@@ -135,6 +202,7 @@ namespace Pie.GameUse
             if (_releasing) return Json(true, null); // Nested device callbacks share this in-progress release.
             ClearInputState();
             PieGameWatch.Stop();
+            PieGameUseBehaviorActions.InvalidateLeaseGeneration(_leaseGeneration);
             _releasing = true;
             try { _session.Dispose(); }
             catch (Exception error) { _cleanupError = error.ToString(); return Json(false, _cleanupError); }
@@ -150,12 +218,13 @@ namespace Pie.GameUse
 
         private static void ClearInputState()
         {
-            Pending.Clear(); Held.Clear();
-            _axis = _queuedAxis = _mouseDelta = Vector2.zero;
-            _axisQueued = _mouseQueued = _lastEmittedDown = _releaseQueued = false;
+            Pending.Clear(); FailAllPendingMouseActions("input_released"); Held.Clear();
+            _axis = _queuedAxis = _mouseDelta = _mousePosition = _mouseScroll = Vector2.zero;
+            _axisQueued = _mouseQueued = _hasMousePosition = _lastEmittedDown = _releaseQueued = false;
             _mouseButtons = 0;
             _activeEpisodeFrames = 0; _episodeDeadline = 0;
             _legacyDownKeyboard = null; _legacyDownMouse = null;
+            ClearExtendedDevicesState();
         }
 
         [Serializable]
@@ -164,8 +233,10 @@ namespace Pie.GameUse
             public bool active, restored;
             public string owner, cleanupError;
             public double leaseSeconds;
-            public int keyboardId, mouseId, pending, buttons;
-            public Vector2 axis, delta;
+            public int keyboardId, mouseId, gamepadId, touchscreenId, pending, buttons, activeTouches;
+            public uint gamepadButtons;
+            public Vector2 axis, delta, leftStick, rightStick;
+            public float leftTrigger, rightTrigger;
             public string[] held;
         }
         [UnityEngine.Scripting.Preserve]
@@ -174,8 +245,11 @@ namespace Pie.GameUse
             owner = _owner, cleanupError = _cleanupError,
             leaseSeconds = Math.Max(0, _episodeDeadline - Time.realtimeSinceStartupAsDouble),
             keyboardId = _session?.Keyboard?.deviceId ?? 0, mouseId = _session?.Mouse?.deviceId ?? 0,
-            pending = Pending.Count + (_axisQueued ? 1 : 0) + (_mouseQueued ? 1 : 0),
-            buttons = _mouseButtons, axis = _axis, delta = _mouseDelta,
+            gamepadId = _session?.Gamepad?.deviceId ?? 0, touchscreenId = _session?.Touchscreen?.deviceId ?? 0,
+            pending = Pending.Count + PendingMouse.Count + ExtendedPendingCount + (_axisQueued ? 1 : 0) + (_mouseQueued ? 1 : 0),
+            buttons = _mouseButtons, activeTouches = ActiveTouchCount, gamepadButtons = _gamepadState.Buttons,
+            axis = _axis, delta = _mouseDelta, leftStick = _gamepadState.LeftStick, rightStick = _gamepadState.RightStick,
+            leftTrigger = _gamepadState.LeftTrigger, rightTrigger = _gamepadState.RightTrigger,
             held = new List<Key>(Held).ConvertAll(key => key.ToString()).ToArray()
         });
 
@@ -198,6 +272,142 @@ namespace Pie.GameUse
             if (down) _mouseButtons |= (ushort)(1 << button); else _mouseButtons &= (ushort)~(1 << button);
             _mouseQueued = true;
             return Json(true, null);
+        }
+
+        [UnityEngine.Scripting.Preserve]
+        public static string MouseMoveTo(float x, float y)
+        {
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            if (!Finite(x) || !Finite(y)) return Json(false, "non-finite position");
+            EnsureDriver();
+            _mousePosition = new Vector2(x, y);
+            _hasMousePosition = true;
+            _mouseQueued = true;
+            return Json(true, null);
+        }
+
+        [UnityEngine.Scripting.Preserve]
+        public static string MouseScroll(float dx, float dy)
+        {
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            if (!Finite(dx) || !Finite(dy) || !Finite(_mouseScroll.x + dx) || !Finite(_mouseScroll.y + dy))
+                return Json(false, "non-finite scroll");
+            if (!_driver && dx == 0f && dy == 0f) return Json(true, null);
+            EnsureDriver();
+            _mouseScroll += new Vector2(dx, dy);
+            _mouseQueued = true;
+            return Json(true, null);
+        }
+
+        [UnityEngine.Scripting.Preserve]
+        public static string MouseClickAt(float x, float y, int button = 0, string expectedRef = "")
+        {
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            if (!Finite(x) || !Finite(y)) return Json(false, "non-finite position");
+            if (button < 0 || button > 4) return Json(false, "invalid mouse button");
+            EnsureDriver();
+            var pos = new Vector2(x, y);
+            bool guarded = !string.IsNullOrWhiteSpace(expectedRef);
+            if (guarded && Cursor.lockState == CursorLockMode.Locked)
+                return Json(false, "cursor_locked");
+            MouseActionJob job = null;
+            if (guarded)
+            {
+                if (LiveMouseJobs.Count >= MaxLiveMouseJobs)
+                    return Json(false, "mouse_action_queue_full");
+                job = new MouseActionJob(++_nextMouseActionId);
+                LiveMouseJobs[job.Id] = job;
+            }
+            // Hover one frame at target position so InputSystemUIInputModule updates
+            // pointerEnter/position before the button rising edge arrives. When expectedRef
+            // is supplied, BeforeInput revalidates the live target AFTER hover and immediately
+            // BEFORE emitting button-down, canceling the click if an overlay/modal appeared.
+            PendingMouse.Enqueue(new PendingMouseStep { Button = null, Down = false, Pos = pos, Job = job });
+            PendingMouse.Enqueue(new PendingMouseStep { Button = button, Down = true, Pos = pos, Job = job, ExpectedRef = guarded ? expectedRef.Trim() : "" });
+            PendingMouse.Enqueue(new PendingMouseStep { Button = null, Down = false, Pos = null, Job = job });
+            PendingMouse.Enqueue(new PendingMouseStep { Button = null, Down = false, Pos = null, Job = job });
+            PendingMouse.Enqueue(new PendingMouseStep { Button = button, Down = false, Pos = pos, Job = job, IsTerminalStep = guarded });
+            PendingMouse.Enqueue(new PendingMouseStep { Button = null, Down = false, Pos = null, Job = job });
+            if (guarded)
+                return $"{{\"ok\":true,\"actionId\":{job.Id},\"pending\":true}}";
+            return Json(true, null);
+        }
+
+        [UnityEngine.Scripting.Preserve]
+        public static string MouseScrollAt(float x, float y, float dx, float dy, string expectedRef = "")
+        {
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            if (!Finite(x) || !Finite(y) || !Finite(dx) || !Finite(dy)) return Json(false, "non-finite scroll");
+            EnsureDriver();
+            var pos = new Vector2(x, y);
+            var delta = new Vector2(dx, dy);
+            bool guarded = !string.IsNullOrWhiteSpace(expectedRef);
+            if (guarded && Cursor.lockState == CursorLockMode.Locked)
+                return Json(false, "cursor_locked");
+            MouseActionJob job = null;
+            if (guarded)
+            {
+                if (LiveMouseJobs.Count >= MaxLiveMouseJobs)
+                    return Json(false, "mouse_action_queue_full");
+                job = new MouseActionJob(++_nextMouseActionId);
+                LiveMouseJobs[job.Id] = job;
+            }
+            // Hover one frame at target position, then revalidate the live scroll container
+            // right before emitting the wheel delta so an intervening overlay cannot steal it.
+            PendingMouse.Enqueue(new PendingMouseStep { Pos = pos, Job = job });
+            PendingMouse.Enqueue(new PendingMouseStep
+            {
+                Pos = pos,
+                ScrollDelta = delta,
+                ForScroll = true,
+                Job = job,
+                ExpectedRef = guarded ? expectedRef.Trim() : "",
+                IsTerminalStep = guarded,
+            });
+            PendingMouse.Enqueue(new PendingMouseStep { Job = job });
+            if (guarded)
+                return $"{{\"ok\":true,\"actionId\":{job.Id},\"pending\":true}}";
+            return Json(true, null);
+        }
+
+        [UnityEngine.Scripting.Preserve]
+        public static string CancelMouseAction(long actionId)
+        {
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            if (actionId <= 0)
+                return "{\"ok\":false,\"error\":\"unknown_action_id\"}";
+            if (LiveMouseJobs.TryGetValue(actionId, out var job))
+            {
+                if (job.Status != "pending")
+                    return "{\"ok\":true,\"canceled\":false,\"status\":\"" + Escape(job.Status) + "\"}";
+                if (job.Pressed)
+                    return "{\"ok\":true,\"canceled\":false,\"alreadyPressed\":true}";
+                job.Canceled = true;
+                job.Status = "failed:canceled";
+                return "{\"ok\":true,\"canceled\":true}";
+            }
+            if (CompletedMouseOutcomes.TryGetValue(actionId, out var done))
+                return "{\"ok\":true,\"canceled\":false,\"status\":\"" + Escape(done) + "\"}";
+            return "{\"ok\":false,\"error\":\"unknown_action_id\"}";
+        }
+
+        [UnityEngine.Scripting.Preserve]
+        public static string GetMouseActionStatus(long actionId)
+        {
+            if (!PieRuntimeOptions.GameUseAllowed) return Disabled();
+            if (actionId <= 0)
+                return "{\"ok\":false,\"status\":\"unknown\",\"error\":\"unknown_action_id\"}";
+            string outcome;
+            if (LiveMouseJobs.TryGetValue(actionId, out var job))
+                outcome = job.Status;
+            else if (!CompletedMouseOutcomes.TryGetValue(actionId, out outcome))
+                return "{\"ok\":false,\"status\":\"unknown\",\"error\":\"unknown_action_id\"}";
+            if (outcome == "pending")
+                return "{\"ok\":true,\"status\":\"pending\"}";
+            if (outcome == "completed")
+                return "{\"ok\":true,\"status\":\"completed\"}";
+            string err = outcome.StartsWith("failed:", StringComparison.Ordinal) ? outcome.Substring(7) : outcome;
+            return $"{{\"ok\":true,\"status\":\"failed\",\"error\":\"{Escape(err)}\"}}";
         }
 
         /// <summary>Deprecated unowned episode guard. Prefer BeginOwnedInput/EndOwnedInput via ctx.gameUse.playWithHarness.</summary>
@@ -275,14 +485,17 @@ string keyName)
         {
             if (!_driver) return Json(true, null);
             Pending.Clear();
+            FailAllPendingMouseActions("input_reset");
             Held.Clear();
             _mouseButtons = 0;
             _mouseDelta = Vector2.zero;
+            _mouseScroll = Vector2.zero;
             _mouseQueued = true;
             _axis = Vector2.zero;
             _queuedAxis = Vector2.zero;
             _axisQueued = false;
             _releaseQueued = true;
+            ReleaseAllExtendedDevices();
             return Json(true, null);
         }
 
@@ -383,8 +596,9 @@ string keyName)
                 if (_session != null) { if (Time.realtimeSinceStartupAsDouble >= _episodeDeadline) Cleanup(); return; }
                 // Legacy Press/Hold/SetAxis have no lease. Drop the driver only
                 // after the final queued device up/neutral event was emitted.
-                if (_cleanupError == null && Pending.Count == 0 && Held.Count == 0 && !_axisQueued && Mathf.Abs(_axis.x) < 0.01f && Mathf.Abs(_axis.y) < 0.01f
-                    && !_mouseQueued && _mouseButtons == 0 && !_lastEmittedDown && !_releaseQueued
+                if (_cleanupError == null && Pending.Count == 0 && PendingMouse.Count == 0 && Held.Count == 0 && !_axisQueued && Mathf.Abs(_axis.x) < 0.01f && Mathf.Abs(_axis.y) < 0.01f
+                    && !_mouseQueued && _mouseButtons == 0 && _mouseScroll.sqrMagnitude == 0f && !_lastEmittedDown && !_releaseQueued
+                    && !HasPendingExtendedInput
                     && _activeEpisodeFrames == 0 && Time.realtimeSinceStartupAsDouble >= _episodeDeadline)
                 { _axis = _queuedAxis = Vector2.zero; RetireDriver(); }
             }
@@ -395,14 +609,80 @@ string keyName)
                 if (_cleanupError != null) return;
                 // Mouse's standard delta control resets in InputSystem's update phase;
                 // queued events run afterwards, using normal action processing.
-                var mouse = _session?.Mouse ?? Mouse.current;
-                if (mouse != null && (_mouseQueued || _mouseButtons != 0 || _session != null))
+                while (PendingMouse.Count > 0)
                 {
-                    InputSystem.QueueStateEvent(mouse, new MouseState { position = mouse.position.ReadValue(), delta = _mouseDelta, buttons = _mouseButtons });
-                    if (_session == null) _legacyDownMouse = _mouseButtons == 0 ? null : mouse;
-                    _mouseDelta = Vector2.zero; _mouseQueued = false;
+                    var step = PendingMouse.Dequeue();
+                    if (step.Job != null && step.Job.Canceled)
+                    {
+                        if (step.IsTerminalStep)
+                            ArchiveCompletedMouseJob(step.Job, step.Job.Status == "pending" ? "failed:canceled" : step.Job.Status);
+                        continue;
+                    }
+                    bool needsVerify = !string.IsNullOrEmpty(step.ExpectedRef)
+                        && ((step.Button.HasValue && step.Down) || step.ScrollDelta.HasValue);
+                    if (needsVerify)
+                    {
+                        var checkPos = step.Pos ?? _mousePosition;
+                        bool stillValid = false;
+                        try
+                        {
+                            string verifyJson = PieUiProbe.VerifyTargetAtPoint(step.ExpectedRef, checkPos.x, checkPos.y, step.ForScroll);
+                            stillValid = !string.IsNullOrEmpty(verifyJson) && verifyJson.Contains("\"ok\":true");
+                        }
+                        catch { stillValid = false; }
+                        if (!stillValid)
+                        {
+                            if (step.Job != null)
+                            {
+                                step.Job.Canceled = true;
+                                step.Job.Status = "failed:target_changed_or_occluded";
+                                if (step.IsTerminalStep)
+                                    ArchiveCompletedMouseJob(step.Job, step.Job.Status);
+                            }
+                            continue;
+                        }
+                    }
+                    if (step.Pos.HasValue)
+                    {
+                        _mousePosition = step.Pos.Value;
+                        _hasMousePosition = true;
+                        _mouseQueued = true;
+                    }
+                    if (step.ScrollDelta.HasValue)
+                    {
+                        _mouseScroll += step.ScrollDelta.Value;
+                        _mouseQueued = true;
+                        if (step.IsTerminalStep && step.Job != null)
+                            ArchiveCompletedMouseJob(step.Job, "completed");
+                        break;
+                    }
+                    if (step.Button == null) break;
+                    if (step.Down)
+                    {
+                        _mouseButtons |= (ushort)(1 << step.Button.Value);
+                        if (step.Job != null) step.Job.Pressed = true;
+                    }
+                    else
+                    {
+                        _mouseButtons &= (ushort)~(1 << step.Button.Value);
+                    }
+                    _mouseQueued = true;
+                    if (step.IsTerminalStep && step.Job != null)
+                    {
+                        step.Job.Pressed = false;
+                        ArchiveCompletedMouseJob(step.Job, "completed");
+                    }
                 }
-                else if (mouse == null && _session == null && _mouseButtons == 0) { _mouseQueued = false; _mouseDelta = Vector2.zero; }
+                var mouse = _session?.Mouse ?? Mouse.current;
+                if (mouse != null && (_mouseQueued || _mouseButtons != 0 || _mouseScroll.sqrMagnitude > 0f || _session != null))
+                {
+                    var pos = _hasMousePosition ? _mousePosition : mouse.position.ReadValue();
+                    InputSystem.QueueStateEvent(mouse, new MouseState { position = pos, delta = _mouseDelta, scroll = _mouseScroll, buttons = _mouseButtons });
+                    if (_session == null) _legacyDownMouse = _mouseButtons == 0 ? null : mouse;
+                    _mouseScroll = Vector2.zero; _mouseDelta = Vector2.zero; _mouseQueued = false;
+                }
+                else if (mouse == null && _session == null && _mouseButtons == 0) { _mouseQueued = false; _mouseDelta = Vector2.zero; _mouseScroll = Vector2.zero; }
+                ApplyExtendedDevicesInput();
                 // Drain pending changes into the held set; frame markers (null)
                 // just advance the queue by one Update.
                 while (Pending.Count > 0)

@@ -449,6 +449,8 @@ namespace Pie
         {
             public readonly string TreeId;
             public readonly string Name;
+            public readonly long InstanceRevision;
+            public readonly string OwnerToken;
             public readonly long CreatedAtUnixMs;
             public readonly NPBehave.Clock Clock;
             public readonly NPBlackboard Blackboard;
@@ -475,10 +477,12 @@ namespace Pie
             public bool IsExecutingAction;
             public string LastTickSource = "";
 
-            public BehaviorTreeInstance(string treeId, string name)
+            public BehaviorTreeInstance(string treeId, string name, long instanceRevision = 0, string ownerToken = "")
             {
                 TreeId = treeId;
                 Name = name;
+                InstanceRevision = instanceRevision;
+                OwnerToken = ownerToken ?? "";
                 CreatedAtUnixMs = NowUnixMs();
                 Clock = NPBehave.UnityContext.GetClock();
                 Blackboard = new NPBlackboard(Clock);

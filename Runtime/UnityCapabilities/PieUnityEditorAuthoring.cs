@@ -358,6 +358,9 @@ namespace Pie
                 _ => SetPlayModeJson(false),
                 capabilityKind: "host",
                 writeScope: "editor");
+
+            PieUnityTestRunner.RegisterEditorTools();
+            PieUnitySceneGuardrails.RegisterEditorTools();
 #endif
         }
 

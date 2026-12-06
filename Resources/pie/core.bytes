@@ -50665,8 +50665,11 @@ ${normalizeHarnessExports(harnessSource)}
     maxSeconds: args.maxSeconds,
     jev: args.jev,
     decisionApi: args.decisionApi,
+    localDecisionApi: args.localDecisionApi,
+    localLatencyBudgetMs: args.localLatencyBudgetMs,
     visualDecisionApi: args.visualDecisionApi,
-    maxRemoteDecisions: args.maxRemoteDecisions,${policy ? "\n    policy: __piePolicy," : ""}${fallbackPolicy ? "\n    fallbackPolicy: __pieFallbackPolicy," : ""}
+    maxRemoteDecisions: args.maxRemoteDecisions,
+    skipDecideWhileUninterruptible: args.skipDecideWhileUninterruptible,${policy ? "\n    policy: __piePolicy," : ""}${fallbackPolicy ? "\n    fallbackPolicy: __pieFallbackPolicy," : ""}
     harness: makeHarness,
     // Compact, DTO-safe preview; the complete request/options/model record is
     // returned separately in decisions (and checkpointed by the host).
@@ -50695,11 +50698,16 @@ ${policy ? `const __piePolicy = ${policy};
     if (!readPath.trim()) throw new Error("readPath is required.");
     if (payload.jev && payload.policySource) throw new Error("pass either jev or policySource, not both.");
     if (payload.jev && payload.decisionApi) throw new Error("pass either jev or decisionApi, not both.");
+    if (payload.jev && payload.localDecisionApi) throw new Error("pass either jev or localDecisionApi, not both.");
+    if (payload.jev && payload.visualDecisionApi) throw new Error("pass either jev or visualDecisionApi, not both.");
     const policySource = payload.policySource === void 0 || payload.policySource === null ? void 0 : String(payload.policySource);
     const fallbackPolicySource = payload.fallbackPolicySource === void 0 || payload.fallbackPolicySource === null ? void 0 : String(payload.fallbackPolicySource);
     const actPath = payload.actPath === void 0 || payload.actPath === null || String(payload.actPath).trim() === "" ? void 0 : String(payload.actPath);
     const detectors = typeof payload.detectors === "boolean" ? payload.detectors : void 0;
     const maxRemoteDecisions = typeof payload.maxRemoteDecisions === "number" ? payload.maxRemoteDecisions : void 0;
+    const localLatencyBudgetMs = typeof payload.localLatencyBudgetMs === "number" ? payload.localLatencyBudgetMs : void 0;
+    const skipDecideWhileUninterruptible = typeof payload.skipDecideWhileUninterruptible === "boolean" ? payload.skipDecideWhileUninterruptible : void 0;
+    const seed = typeof payload.seed === "number" && Number.isFinite(payload.seed) ? payload.seed : void 0;
     return {
       script: harnessDriverSource(harnessSource, { policySource, fallbackPolicySource }),
       name: "game_use_run",
@@ -50712,8 +50720,12 @@ ${policy ? `const __piePolicy = ${policy};
         maxSeconds: payload.maxSeconds,
         jev: payload.jev,
         ...payload.decisionApi !== void 0 ? { decisionApi: payload.decisionApi } : {},
+        ...payload.localDecisionApi !== void 0 ? { localDecisionApi: payload.localDecisionApi } : {},
+        ...localLatencyBudgetMs !== void 0 ? { localLatencyBudgetMs } : {},
         ...payload.visualDecisionApi !== void 0 ? { visualDecisionApi: payload.visualDecisionApi } : {},
-        ...maxRemoteDecisions !== void 0 ? { maxRemoteDecisions } : {}
+        ...maxRemoteDecisions !== void 0 ? { maxRemoteDecisions } : {},
+        ...skipDecideWhileUninterruptible !== void 0 ? { skipDecideWhileUninterruptible } : {},
+        ...seed !== void 0 ? { seed } : {}
       },
       totalTimeoutMs: typeof payload.totalTimeoutMs === "number" ? payload.totalTimeoutMs : 12e4,
       // Game Use may perform first-call reflection binding; async model waits
@@ -50835,9 +50847,46 @@ ${policy ? `const __piePolicy = ${policy};
     text = text.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=_-]+/g, "[REDACTED_IMAGE_DATA_URL]").replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]").replace(/\b(sk-[A-Za-z0-9_-]{8,}|apikey_[A-Za-z0-9_-]{8,})/g, "[REDACTED]").replace(/[A-Za-z0-9+/=]{80,}/g, "[REDACTED_BLOB]");
     return text.length > maxLen ? `${text.slice(0, maxLen)}\u2026` : text;
   }
+  function normalizeIpv6Literal(raw) {
+    const s = raw.toLowerCase();
+    if (!s.includes(":") || !/^[0-9a-f:.]+$/.test(s)) return null;
+    let working = s;
+    if (working.includes(".")) {
+      const lastColon = working.lastIndexOf(":");
+      if (lastColon < 0) return null;
+      const v4 = working.slice(lastColon + 1).split(".");
+      if (v4.length !== 4 || !v4.every((o) => /^\d{1,3}$/.test(o) && Number(o) <= 255)) return null;
+      const hi = (Number(v4[0]) << 8 | Number(v4[1])).toString(16);
+      const lo = (Number(v4[2]) << 8 | Number(v4[3])).toString(16);
+      working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
+    }
+    const halves = working.split("::");
+    if (halves.length > 2) return null;
+    const left = halves[0] ? halves[0].split(":") : [];
+    const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+    const validGroup = (g) => /^[0-9a-f]{1,4}$/.test(g);
+    if (!left.every(validGroup) || !right.every(validGroup)) return null;
+    let groups;
+    if (halves.length === 1) {
+      if (left.length !== 8) return null;
+      groups = left.map((g) => parseInt(g, 16));
+    } else {
+      const missing = 8 - (left.length + right.length);
+      if (missing < 1) return null;
+      groups = [
+        ...left.map((g) => parseInt(g, 16)),
+        ...Array.from({ length: missing }, () => 0),
+        ...right.map((g) => parseInt(g, 16))
+      ];
+    }
+    return groups.map((n) => n.toString(16)).join(":");
+  }
   function parseSafeHttpBaseUrl(raw, label) {
     const trimmed = String(raw ?? "").trim();
-    const m = trimmed.match(/^(https?:)\/\/([^/?#]+)([^?#]*)(\?[^#]*)?(#.*)?$/i);
+    if (/[\u0000-\u001f\u007f\\]/.test(trimmed)) {
+      throw new Error(`${label} must be a valid http(s):// URL without backslashes or control characters`);
+    }
+    const m = trimmed.match(/^(https?:)\/\/([^/?#\\]+)([^?#]*)(\?[^#]*)?(#.*)?$/i);
     if (!m) {
       throw new Error(`${label} must be a valid http(s):// URL`);
     }
@@ -50855,6 +50904,41 @@ ${policy ? `const __piePolicy = ${policy};
     if (hash) {
       throw new Error(`${label} must not include a #fragment`);
     }
+    let authorityHost;
+    let normalizedAuthorityIpv6 = null;
+    let portStr;
+    if (authority.startsWith("[")) {
+      const ipv6Match = authority.match(/^\[([^\]]+)\](?::(.*))?$/);
+      if (!ipv6Match || !ipv6Match[1]) {
+        throw new Error(`${label} must use http(s):// with a valid host`);
+      }
+      normalizedAuthorityIpv6 = normalizeIpv6Literal(ipv6Match[1]);
+      if (!normalizedAuthorityIpv6) {
+        throw new Error(`${label} must use a valid IPv6 literal inside brackets`);
+      }
+      authorityHost = ipv6Match[1].toLowerCase();
+      portStr = ipv6Match[2];
+    } else {
+      const colonIdx = authority.indexOf(":");
+      if (colonIdx !== -1) {
+        authorityHost = authority.slice(0, colonIdx).toLowerCase();
+        portStr = authority.slice(colonIdx + 1);
+      } else {
+        authorityHost = authority.toLowerCase();
+      }
+      if (!authorityHost || authorityHost.includes("[") || authorityHost.includes("]")) {
+        throw new Error(`${label} must use http(s):// with a valid host`);
+      }
+    }
+    if (portStr !== void 0) {
+      if (!/^\d+$/.test(portStr)) {
+        throw new Error(`${label} must have a valid numeric port`);
+      }
+      const portNum = Number(portStr);
+      if (!Number.isSafeInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw new Error(`${label} port must be between 1 and 65535`);
+      }
+    }
     let parsed;
     try {
       parsed = new URL(trimmed);
@@ -50870,7 +50954,29 @@ ${policy ? `const __piePolicy = ${policy};
     if (parsed.hash) {
       throw new Error(`${label} must not include a #fragment`);
     }
+    const canonicalHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (normalizedAuthorityIpv6) {
+      const canonicalIpv6 = normalizeIpv6Literal(canonicalHost);
+      if (!canonicalIpv6 || canonicalIpv6 !== normalizedAuthorityIpv6) {
+        throw new Error(`${label} authority IPv6 host must match canonical parsed host`);
+      }
+    } else if (canonicalHost !== authorityHost) {
+      throw new Error(`${label} authority host must match canonical parsed host`);
+    }
     return { scheme, authority, pathname, search, trimmed };
+  }
+  function isLoopbackHttpUrl(raw) {
+    if (!raw || !raw.trim()) return false;
+    try {
+      const parsed = parseSafeHttpBaseUrl(raw, "loopback check");
+      const url = new URL(parsed.trimmed);
+      const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      if (host === "localhost" || host === "127.0.0.1") return true;
+      const ipv6 = normalizeIpv6Literal(host);
+      return ipv6 === "0:0:0:0:0:0:0:1";
+    } catch {
+      return false;
+    }
   }
   function isRetryableDeciderHttpStatus(status, body) {
     if ((status === 429 || status >= 500 && status <= 599) && body && isQuotaOrBillingFailure(body, status)) {
@@ -50895,17 +51001,55 @@ ${policy ? `const __piePolicy = ${policy};
       base64: frame.base64,
       ...typeof frame.width === "number" && Number.isFinite(frame.width) ? { width: frame.width } : {},
       ...typeof frame.height === "number" && Number.isFinite(frame.height) ? { height: frame.height } : {},
-      ...typeof frame.reason === "string" && frame.reason ? { reason: frame.reason } : {}
+      ...typeof frame.reason === "string" && frame.reason ? { reason: frame.reason } : {},
+      ...typeof frame.capturedAtMs === "number" && Number.isFinite(frame.capturedAtMs) ? { capturedAtMs: frame.capturedAtMs } : {},
+      ...frame.temporalDiff ? { temporalDiff: frame.temporalDiff } : {}
+    };
+  }
+  function extractVisualAttachment(rawVisual, rawHistory) {
+    let visual;
+    const history = [];
+    if (rawVisual && typeof rawVisual === "object" && "after" in rawVisual && "before" in rawVisual) {
+      const pair = rawVisual;
+      const before = extractVisualFrame(pair.before);
+      const after = extractVisualFrame(pair.after);
+      if (before) history.push(before);
+      if (after) visual = after;
+    } else if (rawVisual && typeof rawVisual === "object" && "frame" in rawVisual) {
+      const wrapped = rawVisual;
+      visual = extractVisualFrame(wrapped.frame);
+      if (Array.isArray(wrapped.history)) {
+        for (const entry of wrapped.history.slice(-2)) {
+          const f = extractVisualFrame(entry);
+          if (f) history.push(f);
+        }
+      }
+    } else {
+      visual = extractVisualFrame(rawVisual);
+    }
+    if (!history.length && Array.isArray(rawHistory)) {
+      for (const entry of rawHistory.slice(-2)) {
+        const f = extractVisualFrame(entry);
+        if (f) history.push(f);
+      }
+    }
+    return {
+      ...visual ? { visual } : {},
+      ...history.length ? { visualHistory: history } : {}
+    };
+  }
+  function sanitizeVisualFrame(frame) {
+    return {
+      ...frame,
+      base64: `<omitted:${frame.base64.length} chars>`
     };
   }
   function sanitizeRecordedRequest(request) {
-    if (!request.visual) return request;
+    if (!request.visual && !request.visualHistory?.length) return request;
     return {
       ...request,
-      visual: {
-        ...request.visual,
-        base64: `<omitted:${request.visual.base64.length} chars>`
-      }
+      ...request.visual ? { visual: sanitizeVisualFrame(request.visual) } : {},
+      ...request.visualHistory?.length ? { visualHistory: request.visualHistory.map(sanitizeVisualFrame) } : {}
     };
   }
   async function runEpisode(options) {
@@ -50994,7 +51138,7 @@ ${policy ? `const __piePolicy = ${policy};
         const publicObs = Object.fromEntries(Object.entries(obs).filter(([key]) => !key.startsWith("_")));
         const rawVisual = harness.visual ? await harness.visual(obs) : obs._visual;
         if (options.cancelled?.()) return await finish("cancelled", "cancelled by request", {});
-        const visual = extractVisualFrame(rawVisual);
+        const { visual, visualHistory } = extractVisualAttachment(rawVisual, obs._visualHistory);
         const request = {
           goal: harness.goal,
           situation: publicObs,
@@ -51007,6 +51151,7 @@ ${policy ? `const __piePolicy = ${policy};
             next: stepStates.filter((entry) => !entry.done).slice(1, 4).map((entry) => entry.step.what)
           } : null,
           ...visual ? { visual } : {},
+          ...visualHistory?.length ? { visualHistory } : {},
           askedAt: Date.now() / 1e3
         };
         const recordedRequest = sanitizeRecordedRequest(request);
@@ -51192,9 +51337,23 @@ ${policy ? `const __piePolicy = ${policy};
   // src/game-use/run/game-watch.ts
   var WATCH_PATH = "CS.Pie.GameUse.PieGameWatch.Collect";
   var WATCH_RESET_PATH = "CS.Pie.GameUse.PieGameWatch.Reset";
+  var DEFAULT_THRESHOLDS = {
+    memoryLeakBytes: 64 * 1024 * 1024,
+    // 64 MiB sustained peak growth in one episode
+    gcGen2SpikeCount: 4,
+    magentaRatio: 0.08,
+    // >= 8% pure error-shader #FF00FF pixels
+    blackoutRatio: 0.98,
+    blackoutMaxLumaStdDev: 4,
+    frozenStreak: 3,
+    stuckMinWindowSeconds: 3,
+    stuckMinPathLength: 1.5,
+    stuckMaxNetDisplacement: 0.35
+  };
   var GameWatch = class _GameWatch {
-    constructor(runtime) {
+    constructor(runtime, thresholds = {}) {
       this.runtime = runtime;
+      this.thresholds = { ...DEFAULT_THRESHOLDS, ...thresholds };
     }
     runtime;
     cursor = 0;
@@ -51202,21 +51361,115 @@ ${policy ? `const __piePolicy = ${policy};
     lastWarningCount = 0;
     errors = [];
     warnings = [];
-    frameStats = null;
-    /** Latched when any sampled window qualified as a frame burst: a burst the
-     * game recovered from before the episode ended is still a finding. */
+    thresholds;
+    localPositions = [];
     latchedFrameSpike = null;
-    static async start(runtime) {
+    latchedMemoryLeak = null;
+    latchedGcSpike = null;
+    latchedMagenta = null;
+    latchedBlackout = null;
+    latchedFrozen = null;
+    latchedSpatialStuck = null;
+    static async start(runtime, thresholds = {}) {
       try {
         await Promise.resolve().then(() => runtime.call(WATCH_PATH, ["0"]));
-        const watch = new _GameWatch(runtime);
+        const watch = new _GameWatch(runtime, thresholds);
         await Promise.resolve().then(() => runtime.call(WATCH_RESET_PATH, []));
         return watch;
       } catch {
         return null;
       }
     }
-    /** Pull new log entries + frame stats; call between decisions (cheap). */
+    /** Optional harness-side position feed for spatial stuck detection (works at 60Hz, 120Hz, 240Hz+). */
+    observePosition(x, y, z, t) {
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || !Number.isFinite(t)) return;
+      const decimateSec = 0.05;
+      if (this.localPositions.length === 0) {
+        this.localPositions.push({ x, y, z, t, segLen: 0 });
+      } else {
+        const last2 = this.localPositions[this.localPositions.length - 1];
+        const step = Math.hypot(x - last2.x, y - last2.y, z - last2.z);
+        if (t - last2.t < decimateSec) {
+          last2.x = x;
+          last2.y = y;
+          last2.z = z;
+          last2.segLen += step;
+        } else {
+          this.localPositions.push({ x, y, z, t, segLen: step });
+        }
+      }
+      const windowSec = Math.max(this.thresholds.stuckMinWindowSeconds + 1, 4);
+      while (this.localPositions.length > 2 && t - this.localPositions[0].t > windowSec) {
+        this.localPositions.shift();
+      }
+      if (this.localPositions.length > 240) this.localPositions.shift();
+      if (this.localPositions.length < 2) return;
+      let pathLen = 0;
+      for (let i2 = 1; i2 < this.localPositions.length; i2++) {
+        pathLen += this.localPositions[i2].segLen;
+      }
+      const first = this.localPositions[0];
+      const last = this.localPositions[this.localPositions.length - 1];
+      const windowSpan = last.t - first.t;
+      const netDisp = Math.hypot(last.x - first.x, last.y - first.y, last.z - first.z);
+      this.evaluateSpatialStuck(windowSpan, netDisp, pathLen);
+    }
+    /** Optional harness/simulator-side visual metrics feed (mirrors C# PieVisualAnomalyTracker output). */
+    observeVisualMetrics(metrics) {
+      const samples = metrics.samples ?? 0;
+      if (samples <= 0) return;
+      const magenta = metrics.maxMagentaRatio ?? 0;
+      const frozen = metrics.maxFrozenStreak ?? 0;
+      if (!this.latchedMagenta && magenta >= this.thresholds.magentaRatio) {
+        this.latchedMagenta = `missing-shader magenta detected (${(magenta * 100).toFixed(1)}% of frame pixels)`;
+      }
+      if (!this.latchedBlackout) {
+        const blackMatch = this.findQualifyingSameFramePair(
+          metrics.blackSamples,
+          metrics.maxBlackRatio,
+          metrics.blackFrameLumaStdDev,
+          samples,
+          metrics.minLumaStdDev
+        );
+        if (blackMatch) {
+          this.latchedBlackout = `solid black screen detected (${(blackMatch.ratio * 100).toFixed(1)}% black, lumaStdDev=${blackMatch.lumaStdDev.toFixed(2)})`;
+        } else {
+          const whiteMatch = this.findQualifyingSameFramePair(
+            metrics.whiteSamples,
+            metrics.maxWhiteRatio,
+            metrics.whiteFrameLumaStdDev,
+            samples,
+            metrics.minLumaStdDev
+          );
+          if (whiteMatch) {
+            this.latchedBlackout = `solid white screen detected (${(whiteMatch.ratio * 100).toFixed(1)}% white, lumaStdDev=${whiteMatch.lumaStdDev.toFixed(2)})`;
+          }
+        }
+      }
+      if (!this.latchedFrozen && samples >= 2 && frozen >= this.thresholds.frozenStreak) {
+        this.latchedFrozen = `frozen frame detected (${frozen} consecutive identical visual frames)`;
+      }
+    }
+    findQualifyingSameFramePair(skyline, maxRatio, jointStdDev, samples, minLumaStdDev) {
+      if (Array.isArray(skyline) && skyline.length > 0) {
+        for (const pair of skyline) {
+          if (typeof pair?.ratio === "number" && typeof pair?.lumaStdDev === "number" && pair.ratio >= this.thresholds.blackoutRatio && pair.lumaStdDev <= this.thresholds.blackoutMaxLumaStdDev) {
+            return pair;
+          }
+        }
+      }
+      const sameFrameStd = jointStdDev !== void 0 ? jointStdDev : samples === 1 ? minLumaStdDev : void 0;
+      if (typeof maxRatio === "number" && typeof sameFrameStd === "number" && maxRatio >= this.thresholds.blackoutRatio && sameFrameStd <= this.thresholds.blackoutMaxLumaStdDev) {
+        return { ratio: maxRatio, lumaStdDev: sameFrameStd };
+      }
+      return null;
+    }
+    evaluateSpatialStuck(windowSec, netDisp, pathLen) {
+      if (!this.latchedSpatialStuck && windowSec >= this.thresholds.stuckMinWindowSeconds && pathLen >= this.thresholds.stuckMinPathLength && netDisp <= this.thresholds.stuckMaxNetDisplacement) {
+        this.latchedSpatialStuck = `spatial stuck loop (${pathLen.toFixed(2)}m path with only ${netDisp.toFixed(2)}m net displacement over ${windowSec.toFixed(1)}s)`;
+      }
+    }
+    /** Pull new log entries, frame stats, memory/GC, visual anomaly & spatial stats. */
     async sample() {
       try {
         const raw = await this.runtime.call(WATCH_PATH, [String(this.cursor)]);
@@ -51238,17 +51491,41 @@ ${policy ? `const __piePolicy = ${policy};
           this.lastWarningCount = Math.max(this.lastWarningCount, payload.warningCount);
         }
         if (typeof payload.avgFrameMs === "number") {
-          const stats = {
-            avgFrameMs: payload.avgFrameMs,
-            worstFrameMs: payload.worstFrameMs ?? 0,
-            over33: payload.over33 ?? 0,
-            over50: payload.over50 ?? 0,
-            frames: payload.frameCount ?? 0
-          };
-          this.frameStats = stats;
-          if (stats.frames > 60 && stats.over33 > Math.max(10, Math.floor(stats.frames * 0.1))) {
-            this.latchedFrameSpike = `${stats.over33} frames over 33ms (worst ${stats.worstFrameMs.toFixed(1)}ms, avg ${stats.avgFrameMs.toFixed(1)}ms)`;
+          const frames = payload.frameCount ?? 0;
+          const over33 = payload.over33 ?? 0;
+          const worstFrameMs = payload.worstFrameMs ?? 0;
+          if (frames > 60 && over33 > Math.max(10, Math.floor(frames * 0.1))) {
+            this.latchedFrameSpike = `${over33} frames over 33ms (worst ${worstFrameMs.toFixed(1)}ms, avg ${payload.avgFrameMs.toFixed(1)}ms)`;
           }
+        }
+        if (!this.latchedMemoryLeak && typeof payload.managedHeapDeltaBytes === "number" && payload.managedHeapDeltaBytes >= this.thresholds.memoryLeakBytes) {
+          const deltaMb = payload.managedHeapDeltaBytes / (1024 * 1024);
+          const peakMb = (payload.managedHeapPeakBytes ?? payload.managedHeapBytes ?? 0) / (1024 * 1024);
+          this.latchedMemoryLeak = `managed heap grew by +${deltaMb.toFixed(1)} MiB (peak ${peakMb.toFixed(1)} MiB)`;
+        }
+        if (!this.latchedGcSpike && typeof payload.gcGen2Delta === "number" && payload.gcGen2Delta >= this.thresholds.gcGen2SpikeCount) {
+          this.latchedGcSpike = `${payload.gcGen2Delta} Gen2 GC collections during episode (Gen0=${payload.gcGen0Delta ?? 0}, Gen1=${payload.gcGen1Delta ?? 0})`;
+        }
+        if (typeof payload.visualSamples === "number" && payload.visualSamples > 0) {
+          this.observeVisualMetrics({
+            samples: payload.visualSamples,
+            maxMagentaRatio: payload.maxMagentaRatio,
+            maxBlackRatio: payload.maxBlackRatio,
+            blackFrameLumaStdDev: payload.blackFrameLumaStdDev,
+            blackSamples: payload.blackSamples,
+            maxWhiteRatio: payload.maxWhiteRatio,
+            whiteFrameLumaStdDev: payload.whiteFrameLumaStdDev,
+            whiteSamples: payload.whiteSamples,
+            minLumaStdDev: payload.minLumaStdDev,
+            maxFrozenStreak: payload.maxFrozenStreak
+          });
+        }
+        if (typeof payload.positionSamples === "number" && payload.positionSamples >= 2 && typeof payload.stuckWindowSeconds === "number" && typeof payload.stuckNetDisplacement === "number" && typeof payload.stuckPathLength === "number") {
+          this.evaluateSpatialStuck(
+            payload.stuckWindowSeconds,
+            payload.stuckNetDisplacement,
+            payload.stuckPathLength
+          );
         }
       } catch {
       }
@@ -51272,9 +51549,13 @@ ${policy ? `const __piePolicy = ${policy};
           samples: this.warnings.slice(0, 3)
         });
       }
-      if (this.latchedFrameSpike) {
-        out.push({ kind: "frame-spike", note: this.latchedFrameSpike });
-      }
+      if (this.latchedFrameSpike) out.push({ kind: "frame-spike", note: this.latchedFrameSpike });
+      if (this.latchedMemoryLeak) out.push({ kind: "memory-leak", note: this.latchedMemoryLeak });
+      if (this.latchedGcSpike) out.push({ kind: "gc-spike", note: this.latchedGcSpike });
+      if (this.latchedMagenta) out.push({ kind: "visual-magenta", note: this.latchedMagenta });
+      if (this.latchedBlackout) out.push({ kind: "visual-blackout", note: this.latchedBlackout });
+      if (this.latchedFrozen) out.push({ kind: "visual-frozen", note: this.latchedFrozen });
+      if (this.latchedSpatialStuck) out.push({ kind: "spatial-stuck", note: this.latchedSpatialStuck });
       return out;
     }
   };
@@ -51513,9 +51794,12 @@ ${policy ? `const __piePolicy = ${policy};
           }
           throw new DecideError(`remote decision budget exhausted (${maxRemote})`, false);
         }
-        const target = request.visual && !options.delegate.supportsVisual && options.visualDelegate?.supportsVisual ? options.visualDelegate : options.delegate;
+        const hasVisual = Boolean(request.visual || request.visualHistory?.length);
+        const target = hasVisual && !options.delegate.supportsVisual && options.visualDelegate?.supportsVisual ? options.visualDelegate : options.delegate;
         const result = await target.decide(request);
-        if (!result.cached) remoteCalls += 1;
+        if (!result.cached && result.source !== "local" && result.source !== "scripted" && result.source !== "fallback") {
+          remoteCalls += 1;
+        }
         return result;
       }
     };
@@ -51779,8 +52063,12 @@ ${lines.join("\n")}`;
     if (request.recent.length) {
       parts.push(`Recent: ${request.recent.slice(-5).map((r) => `${r.option}${r.input ? `(${JSON.stringify(r.input.slice(0, 48))})` : ""}=${r.worked ? "ok" : "failed"}`).join(", ")}`);
     }
-    if (request.visual?.reason) {
-      parts.push(`Visual attached (${request.visual.width ?? "?"}x${request.visual.height ?? "?"}): ${request.visual.reason}`);
+    const hasHistory = Boolean(request.visualHistory && request.visualHistory.length > 0);
+    if (request.visual?.reason || hasHistory || request.visual?.temporalDiff) {
+      const diff = request.visual?.temporalDiff;
+      const diffNote = diff ? ` | motion dt=${Math.round(diff.dtMs)}ms changed=${(diff.changedRatio * 100).toFixed(1)}% centroid=(${diff.centroidX.toFixed(2)},${diff.centroidY.toFixed(2)}) L/C/R=${diff.leftMotion.toFixed(2)}/${diff.centerMotion.toFixed(2)}/${diff.rightMotion.toFixed(2)}` : "";
+      const frameLabel = hasHistory ? `Temporal visual pair (${(request.visualHistory?.length ?? 0) + (request.visual ? 1 : 0)} chronological frames, ${request.visual?.width ?? "?"}x${request.visual?.height ?? "?"})` : `Visual attached (${request.visual?.width ?? "?"}x${request.visual?.height ?? "?"})`;
+      parts.push(`${frameLabel}: ${request.visual?.reason ?? "temporal"}${diffNote}`);
     }
     parts.push(`Situation: ${JSON.stringify(request.situation)}`);
     if (multiQuestions) {
@@ -52043,10 +52331,34 @@ ${optionLines.join("\n")}`);
     }
     return `${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
   }
+  function collectRequestVisualFrames(request, includeVisual) {
+    if (!includeVisual) return [];
+    const frames = [];
+    if (request.visualHistory?.length) {
+      const recentPrior = request.visualHistory.filter((f) => Boolean(f?.base64)).slice(-1);
+      frames.push(...recentPrior);
+    }
+    if (request.visual?.base64) {
+      frames.push(request.visual);
+    }
+    return frames;
+  }
   function visualCacheToken(request, includeVisual) {
-    if (!includeVisual || !request.visual) return null;
-    const b64 = request.visual.base64;
-    return `${request.visual.mimeType}:${b64.length}:${fnv1aDual(b64)}`;
+    const frames = collectRequestVisualFrames(request, includeVisual);
+    if (!frames.length) return null;
+    const framePart = frames.map((f) => `${f.mimeType}:${f.base64.length}:${fnv1aDual(f.base64)}`).join("|");
+    const diff = request.visual?.temporalDiff;
+    if (!diff) return framePart;
+    const diffPart = [
+      Math.round(diff.dtMs),
+      diff.changedRatio.toFixed(4),
+      diff.centroidX.toFixed(3),
+      diff.centroidY.toFixed(3),
+      diff.leftMotion.toFixed(3),
+      diff.centerMotion.toFixed(3),
+      diff.rightMotion.toFixed(3)
+    ].join(",");
+    return `${framePart}#diff:${diffPart}`;
   }
   function createDecisionApiDecider(options) {
     const protocol = options.protocol ?? "systemone";
@@ -52080,6 +52392,7 @@ ${optionLines.join("\n")}`);
     }
     const isResponses = protocol === "openai-responses";
     const endpointUrl = isResponses ? resolveResponsesUrl(options.baseUrl) : resolveChatCompletionsUrl(options.baseUrl);
+    const isLocalEndpoint = isLoopbackHttpUrl(options.baseUrl);
     const model = options.model.trim();
     const timeoutMs = Math.max(100, Math.floor(options.timeoutMs ?? 8e3));
     const cacheTtlMs = options.cacheTtlMs ?? 3e4;
@@ -52116,7 +52429,8 @@ ${optionLines.join("\n")}`);
         const started = clockNow();
         const hasQuestions = Boolean(request.questions && Object.keys(request.questions).length > 0);
         if (!hasQuestions && !Object.keys(request.options).length) throw new DecideError("no options offered", false);
-        const includeVisual = supportsVisual && Boolean(request.visual?.base64);
+        const includeVisual = supportsVisual && Boolean(request.visual?.base64 || request.visualHistory?.some((f) => f?.base64));
+        const visualFrames = collectRequestVisualFrames(request, includeVisual);
         const key = JSON.stringify([
           request.goal,
           request.situation,
@@ -52152,23 +52466,30 @@ ${optionLines.join("\n")}`);
           input: [
             {
               role: "user",
-              content: includeVisual && request.visual ? [
+              content: visualFrames.length > 0 ? [
                 { type: "input_text", text: prompt },
-                { type: "input_image", image_url: `data:${request.visual.mimeType};base64,${request.visual.base64}` }
+                ...visualFrames.map((frame) => ({
+                  type: "input_image",
+                  image_url: `data:${frame.mimeType};base64,${frame.base64}`
+                }))
               ] : [{ type: "input_text", text: prompt }]
             }
           ]
         } : {
           model,
           ...options.temperature !== void 0 ? { temperature: options.temperature } : {},
+          ...options.jsonMode ? { response_format: { type: "json_object" } } : {},
           max_tokens: 512,
           messages: [
             { role: "system", content: "You select one legal game action option. Respond strictly with valid JSON." },
             {
               role: "user",
-              content: includeVisual && request.visual ? [
+              content: visualFrames.length > 0 ? [
                 { type: "text", text: prompt },
-                { type: "image_url", image_url: { url: `data:${request.visual.mimeType};base64,${request.visual.base64}` } }
+                ...visualFrames.map((frame) => ({
+                  type: "image_url",
+                  image_url: { url: `data:${frame.mimeType};base64,${frame.base64}` }
+                }))
               ] : prompt
             }
           ]
@@ -52179,13 +52500,16 @@ ${optionLines.join("\n")}`);
             throw new DecideError("decision-api request cancelled", false);
           }
           try {
+            const headers = {
+              "content-type": "application/json",
+              connection: "keep-alive"
+            };
+            if (options.apiKey?.trim()) {
+              headers.authorization = `Bearer ${options.apiKey.trim()}`;
+            }
             const response = await options.http.request(endpointUrl, {
               method: "POST",
-              headers: {
-                "content-type": "application/json",
-                authorization: `Bearer ${options.apiKey}`,
-                connection: "keep-alive"
-              },
+              headers,
               body: JSON.stringify(payload),
               timeoutMs,
               cancelToken: request.cancelToken
@@ -52225,14 +52549,246 @@ ${optionLines.join("\n")}`);
           latencyS: (finished - started) / 1e3,
           usage: parsed.usage,
           model: parsed.model,
-          source: "remote",
+          source: isLocalEndpoint ? "local" : "remote",
           cached: false
         };
       }
     };
   }
 
+  // src/game-use/decide/tiered-decider.ts
+  function createLinkedCancelToken(parent) {
+    let isCancelled = Boolean(parent?.cancelled);
+    const listeners = /* @__PURE__ */ new Set();
+    const fire = () => {
+      if (isCancelled) return;
+      isCancelled = true;
+      for (const fn of [...listeners]) {
+        try {
+          fn();
+        } catch {
+        }
+      }
+      listeners.clear();
+    };
+    const unsubParent = parent ? parent.onCancel(fire) : () => {
+    };
+    return {
+      token: {
+        get cancelled() {
+          return isCancelled;
+        },
+        onCancel(listener) {
+          if (isCancelled) {
+            listener();
+            return () => {
+            };
+          }
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        }
+      },
+      cancel: fire,
+      dispose() {
+        unsubParent();
+        listeners.clear();
+      }
+    };
+  }
+  function createTieredDecider(options) {
+    const latencyBudgetMs = Math.max(25, Math.floor(options.latencyBudgetMs ?? 500));
+    const maxConsecutiveFailures = Math.max(1, Math.floor(options.maxConsecutiveLocalFailures ?? 2));
+    const circuitResetMs = Math.max(100, Math.floor(options.circuitResetMs ?? 15e3));
+    const clockNow = options.now ?? nowMs;
+    let localHits = 0;
+    let localFailures = 0;
+    let localTimeouts = 0;
+    let cloudEscalations = 0;
+    let visualEscalations = 0;
+    let circuitTrips = 0;
+    let circuitBypasses = 0;
+    let consecutiveFailures = 0;
+    let circuitOpenedAt = -Infinity;
+    let circuitState = "closed";
+    let halfOpenProbeInFlight = false;
+    let circuitEpoch = 0;
+    let totalLocalLatencyMs = 0;
+    let totalCloudLatencyMs = 0;
+    const isCircuitCurrentlyOpen = (now) => {
+      if (circuitState === "closed") return false;
+      if (circuitState === "half-open") return true;
+      return now - circuitOpenedAt < circuitResetMs;
+    };
+    const tryAcquireLocalSlot = (now) => {
+      if (circuitState === "closed") {
+        return { allowed: true, isHalfOpenProbe: false, epoch: circuitEpoch };
+      }
+      if (circuitState === "half-open") {
+        return { allowed: false, isHalfOpenProbe: false, epoch: circuitEpoch };
+      }
+      if (now - circuitOpenedAt >= circuitResetMs && !halfOpenProbeInFlight) {
+        circuitState = "half-open";
+        halfOpenProbeInFlight = true;
+        circuitEpoch++;
+        return { allowed: true, isHalfOpenProbe: true, epoch: circuitEpoch };
+      }
+      return { allowed: false, isHalfOpenProbe: false, epoch: circuitEpoch };
+    };
+    const recordLocalFailure = (now, isTimeout, callEpoch, isHalfOpenProbe) => {
+      localFailures++;
+      if (isTimeout) localTimeouts++;
+      if (callEpoch !== circuitEpoch) return;
+      if (isHalfOpenProbe) {
+        halfOpenProbeInFlight = false;
+        circuitState = "open";
+        circuitOpenedAt = now;
+        consecutiveFailures++;
+        circuitEpoch++;
+        return;
+      }
+      consecutiveFailures++;
+      if (consecutiveFailures >= maxConsecutiveFailures) {
+        circuitState = "open";
+        circuitOpenedAt = now;
+        circuitTrips++;
+        circuitEpoch++;
+      }
+    };
+    const recordLocalSuccess = (callEpoch, isHalfOpenProbe) => {
+      if (callEpoch !== circuitEpoch) return;
+      consecutiveFailures = 0;
+      circuitOpenedAt = -Infinity;
+      circuitState = "closed";
+      if (isHalfOpenProbe) {
+        halfOpenProbeInFlight = false;
+      }
+    };
+    const validateAnswer = (request, ans) => {
+      if (request.questions && Object.keys(request.questions).length > 0) {
+        if (!ans.answers) return "missing answers for multi-question request";
+        const qErr = validQuestionAnswers(request.questions, ans.answers);
+        if (qErr) return qErr;
+        const firstKey = Object.keys(request.questions)[0];
+        if (firstKey && ans.answers[firstKey] !== void 0 && ans.choice !== ans.answers[firstKey]) {
+          return `choice "${ans.choice}" disagrees with first question answer "${ans.answers[firstKey]}"`;
+        }
+        return null;
+      }
+      return validChoice(request, ans.choice, ans.input);
+    };
+    const selectCloudTarget = (request) => {
+      const hasVisual = Boolean(request.visual || request.visualHistory?.length);
+      if (hasVisual && !options.cloud.supportsVisual && options.visualCloud?.supportsVisual) {
+        return options.visualCloud;
+      }
+      return options.cloud;
+    };
+    const invokeCloud = async (request) => {
+      const t0 = clockNow();
+      const target = selectCloudTarget(request);
+      const res = await target.decide(request);
+      totalCloudLatencyMs += Math.max(0, clockNow() - t0);
+      cloudEscalations++;
+      return res;
+    };
+    return {
+      kind: `tiered(${options.local.kind}->${options.cloud.kind})`,
+      supportsVisual: Boolean(
+        options.local.supportsVisual || options.cloud.supportsVisual || options.visualCloud?.supportsVisual
+      ),
+      async warmUp() {
+        await Promise.allSettled([
+          options.local.warmUp?.() ?? Promise.resolve(),
+          options.cloud.warmUp?.() ?? Promise.resolve()
+        ]);
+      },
+      getStats() {
+        const now = clockNow();
+        return {
+          localHits,
+          localFailures,
+          localTimeouts,
+          cloudEscalations,
+          visualEscalations,
+          circuitTrips,
+          circuitBypasses,
+          circuitOpen: isCircuitCurrentlyOpen(now),
+          avgLocalLatencyMs: localHits > 0 ? Math.round(totalLocalLatencyMs / localHits * 100) / 100 : 0,
+          avgCloudLatencyMs: cloudEscalations > 0 ? Math.round(totalCloudLatencyMs / cloudEscalations * 100) / 100 : 0
+        };
+      },
+      async decide(request) {
+        if (request.cancelToken?.cancelled) {
+          throw new DecideError("tiered decider cancelled", false);
+        }
+        const hasVisual = Boolean(request.visual || request.visualHistory?.length);
+        if (hasVisual && !options.local.supportsVisual) {
+          visualEscalations++;
+          return invokeCloud(request);
+        }
+        if (options.shouldEscalateToCloud?.(request)) {
+          return invokeCloud(request);
+        }
+        const now = clockNow();
+        const slot = tryAcquireLocalSlot(now);
+        if (!slot.allowed) {
+          circuitBypasses++;
+          return invokeCloud(request);
+        }
+        const linked = createLinkedCancelToken(request.cancelToken);
+        let timedOut = false;
+        let timer;
+        const t0 = clockNow();
+        try {
+          const localPromise = options.local.decide({ ...request, cancelToken: linked.token });
+          const timeoutPromise = new Promise((_resolve, reject) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              linked.cancel();
+              reject(new DecideError(`local model exceeded latency budget (${latencyBudgetMs}ms)`, true));
+            }, latencyBudgetMs);
+          });
+          const ans = await Promise.race([localPromise, timeoutPromise]);
+          if (timer) clearTimeout(timer);
+          linked.dispose();
+          const invalid = validateAnswer(request, ans);
+          if (invalid) {
+            recordLocalFailure(clockNow(), false, slot.epoch, slot.isHalfOpenProbe);
+            return invokeCloud(request);
+          }
+          recordLocalSuccess(slot.epoch, slot.isHalfOpenProbe);
+          localHits++;
+          totalLocalLatencyMs += Math.max(0, clockNow() - t0);
+          return {
+            ...ans,
+            source: ans.source ?? (ans.cached ? "cache" : "local")
+          };
+        } catch (err) {
+          if (timer) clearTimeout(timer);
+          linked.dispose();
+          if (request.cancelToken?.cancelled) {
+            if (slot.isHalfOpenProbe && slot.epoch === circuitEpoch) {
+              halfOpenProbeInFlight = false;
+              circuitState = "open";
+            }
+            throw err;
+          }
+          recordLocalFailure(clockNow(), timedOut, slot.epoch, slot.isHalfOpenProbe);
+          return invokeCloud(request);
+        }
+      }
+    };
+  }
+
   // src/game-use/decide/models-config.ts
+  var LOCAL_RUNTIME_DEFAULT_URLS = {
+    ollama: "http://127.0.0.1:11434/v1",
+    lmstudio: "http://127.0.0.1:1234/v1",
+    "llama-cpp": "http://127.0.0.1:8080/v1",
+    vllm: "http://127.0.0.1:8000/v1"
+  };
   var VALID_PROTOCOLS = /* @__PURE__ */ new Set(["systemone", "openai-compat", "openai-responses"]);
   var OPENAI_COMPAT_PROFILE_APIS = /* @__PURE__ */ new Set(["openai-completions", "openai-chat", "openai-compat"]);
   function defaultReadModelsJson() {
@@ -52336,14 +52892,14 @@ ${optionLines.join("\n")}`);
     validateEndpointShape(ref2, slot);
     const slotDefault = doc?.gameUse?.[slot];
     const hasExplicitEndpoint = Boolean(
-      ref2.protocol || ref2.provider || ref2.modelId || ref2.baseUrl || ref2.model || ref2.apiKey || ref2.apiKeyEnv
+      ref2.protocol || ref2.localRuntime || ref2.provider || ref2.modelId || ref2.baseUrl || ref2.model || ref2.apiKey || ref2.apiKeyEnv
     );
     const shouldLoadSlotDefault = ref2.useDefault === true || !hasExplicitEndpoint;
     if (shouldLoadSlotDefault && !slotDefault) {
       throw new Error(`GameUse ${slot}: not configured in ~/.pie/models.json (expected gameUse.${slot})`);
     }
     const usesSlotDefault = Boolean(
-      slotDefault && (shouldLoadSlotDefault || !ref2.provider && !ref2.modelId && !ref2.apiKey && !ref2.apiKeyEnv && (!ref2.protocol || ref2.protocol === slotDefault.protocol))
+      slotDefault && (shouldLoadSlotDefault || !ref2.provider && !ref2.modelId && !ref2.localRuntime && !ref2.baseUrl && !ref2.apiKey && !ref2.apiKeyEnv && (!ref2.protocol || ref2.protocol === slotDefault.protocol))
     );
     if (usesSlotDefault && slotDefault) validateEndpointShape(slotDefault, slot);
     const merged = usesSlotDefault && slotDefault ? { ...slotDefault, ...ref2 } : ref2;
@@ -52360,8 +52916,9 @@ ${optionLines.join("\n")}`);
         slot,
         merged.protocol
       );
+      const resolvedBaseUrl = merged.baseUrl?.trim() ? validateUrl(merged.baseUrl, `GameUse ${slot}`) : resolved.baseUrl;
       const apiKey2 = merged.apiKey?.trim() || (merged.apiKeyEnv ? getEnv(merged.apiKeyEnv) : void 0) || resolved.profileApiKey || "";
-      if (!apiKey2) {
+      if (!apiKey2 && !isLoopbackHttpUrl(resolvedBaseUrl)) {
         throw new Error(
           `GameUse ${slot}: no API key available for profile "${merged.provider.trim()}/${merged.modelId.trim()}" (configure apiKey or apiKeyEnv)`
         );
@@ -52369,24 +52926,31 @@ ${optionLines.join("\n")}`);
       const supportsVisual = merged.supportsVisual !== void 0 ? merged.supportsVisual : resolved.declaredVisual !== void 0 ? resolved.declaredVisual : slot === "visualDecision";
       return {
         protocol: resolved.protocol,
-        baseUrl: merged.baseUrl?.trim() ? validateUrl(merged.baseUrl, `GameUse ${slot}`) : resolved.baseUrl,
+        baseUrl: resolvedBaseUrl,
         model: merged.model?.trim() || resolved.model,
         apiKey: apiKey2,
         supportsVisual,
+        ...merged.jsonMode !== void 0 ? { jsonMode: merged.jsonMode } : {},
         timeoutMs: merged.timeoutMs,
         cacheTtlMs: merged.cacheTtlMs,
         cacheMaxEntries: merged.cacheMaxEntries,
         warmEveryMs: merged.warmEveryMs
       };
     }
-    const protocol = merged.protocol ?? "systemone";
+    const presetUrl = merged.localRuntime ? LOCAL_RUNTIME_DEFAULT_URLS[merged.localRuntime] : void 0;
+    if (merged.localRuntime && !presetUrl) {
+      throw new Error(`GameUse ${slot}: unsupported localRuntime "${String(merged.localRuntime)}"`);
+    }
+    const protocol = merged.protocol ?? (merged.localRuntime || slot === "localDecision" ? "openai-compat" : "systemone");
+    const rawBaseUrl = merged.baseUrl?.trim() || presetUrl;
+    const baseUrl = rawBaseUrl ? validateUrl(rawBaseUrl, `GameUse ${slot}`) : void 0;
+    const isLocalLoopback = Boolean(baseUrl && isLoopbackHttpUrl(baseUrl) && (protocol === "openai-compat" || protocol === "openai-responses"));
     const apiKey = merged.apiKey?.trim() || (merged.apiKeyEnv ? getEnv(merged.apiKeyEnv) : void 0) || (protocol === "systemone" ? getEnv("TYPESAFE_API_KEY") || getEnv("JEV_API_KEY") : void 0) || "";
-    if (!apiKey) {
+    if (!apiKey && !isLocalLoopback) {
       throw new Error(
         `GameUse ${slot}: missing API key (configure gameUse.${slot} in ~/.pie/models.json` + (protocol === "systemone" ? " or set TYPESAFE_API_KEY)" : " or pass provider/modelId)")
       );
     }
-    const baseUrl = merged.baseUrl?.trim() ? validateUrl(merged.baseUrl, `GameUse ${slot}`) : void 0;
     if (protocol === "openai-compat" || protocol === "openai-responses") {
       if (!baseUrl) {
         throw new Error(`GameUse ${slot}: ${protocol} endpoint requires baseUrl (or provider/modelId from ~/.pie/models.json)`);
@@ -52401,6 +52965,7 @@ ${optionLines.join("\n")}`);
       baseUrl,
       model: merged.model?.trim(),
       supportsVisual: merged.supportsVisual ?? (slot === "visualDecision" && (protocol === "openai-compat" || protocol === "openai-responses")),
+      ...merged.jsonMode !== void 0 ? { jsonMode: merged.jsonMode } : isLocalLoopback ? { jsonMode: true } : {},
       timeoutMs: merged.timeoutMs,
       cacheTtlMs: merged.cacheTtlMs,
       cacheMaxEntries: merged.cacheMaxEntries,
@@ -53095,14 +53660,15 @@ ${optionLines.join("\n")}`);
     if (mask?.actionMap && mask.actionMap.toLowerCase() !== "gameplay") {
       return { escalate: true, reason: "non_gameplay_map" };
     }
-    if (env.stuck) return { escalate: true, reason: "stuck" };
+    const temporalHint = options.allowTemporal === true ? { temporal: true } : {};
+    if (env.stuck) return { escalate: true, reason: "stuck", ...temporalHint };
     const failThreshold = Math.max(1, Math.floor(options.failureThreshold ?? 2));
     const activeFailures = memory.activeFailures(nowS);
     if (activeFailures.some((f) => f.count >= failThreshold)) {
-      return { escalate: true, reason: "repeated_failure" };
+      return { escalate: true, reason: "repeated_failure", ...temporalHint };
     }
     const hasUnknownNearby = memory.getActors().some((a) => a.visibility === "visible" && a.dist <= 6 && (a.type === "unknown" || a.faction === "unknown")) || memory.getItems().some((i2) => i2.where === "world" && i2.visibility === "visible" && (i2.dist ?? 99) <= 6 && i2.type === "unknown") || memory.getZones().some((z) => z.visibility === "visible" && z.inside && z.type === "unknown");
-    if (hasUnknownNearby) return { escalate: true, reason: "unknown_entity" };
+    if (hasUnknownNearby) return { escalate: true, reason: "unknown_entity", ...temporalHint };
     const patrol = options.patrolIntervalS ?? 0;
     if (patrol > 0 && (options.lastVisualAtS === void 0 || nowS - options.lastVisualAtS >= patrol)) {
       return { escalate: true, reason: "patrol" };
@@ -53113,8 +53679,25 @@ ${optionLines.join("\n")}`);
   // src/game-use/run/visual-capture.ts
   var BEGIN_PATH = "CS.Pie.GameUse.PieVisualCapture.BeginSmallFrameCapture";
   var BEGIN_GAME_VIEW_PATH = "CS.Pie.GameUse.PieVisualCapture.BeginGameViewSmallFrameCapture";
+  var BEGIN_TEMPORAL_FOLLOWUP_PATH = "CS.Pie.GameUse.PieVisualCapture.BeginTemporalFollowUpCapture";
   var POLL_PATH = "CS.Pie.GameUse.PieVisualCapture.PollSmallFrameJson";
   var CANCEL_PATH = "CS.Pie.GameUse.PieVisualCapture.CancelCapture";
+  function parseTemporalDiff(raw) {
+    if (!raw || typeof raw !== "object") return void 0;
+    if (typeof raw.dtMs !== "number" || typeof raw.changedRatio !== "number" || typeof raw.meanAbsDiff !== "number" || typeof raw.centroidX !== "number" || typeof raw.centroidY !== "number" || typeof raw.leftMotion !== "number" || typeof raw.centerMotion !== "number" || typeof raw.rightMotion !== "number") {
+      return void 0;
+    }
+    return {
+      dtMs: raw.dtMs,
+      changedRatio: raw.changedRatio,
+      meanAbsDiff: raw.meanAbsDiff,
+      centroidX: raw.centroidX,
+      centroidY: raw.centroidY,
+      leftMotion: raw.leftMotion,
+      centerMotion: raw.centerMotion,
+      rightMotion: raw.rightMotion
+    };
+  }
   function parseJson(raw) {
     if (raw && typeof raw === "object") return raw;
     if (typeof raw !== "string" || !raw.trim()) return null;
@@ -53174,12 +53757,15 @@ ${optionLines.join("\n")}`);
         if (state.status === "done") {
           settled = true;
           if (!state.base64) return null;
+          const temporalDiff = parseTemporalDiff(state.temporalDiff);
           return {
             mimeType: state.mimeType === "image/png" ? "image/png" : "image/jpeg",
             base64: state.base64,
             width: typeof state.width === "number" ? state.width : width,
             height: typeof state.height === "number" ? state.height : height,
-            reason: state.reason || reason || void 0
+            reason: state.reason || reason || void 0,
+            ...typeof state.capturedAtMs === "number" && Number.isFinite(state.capturedAtMs) ? { capturedAtMs: state.capturedAtMs } : {},
+            ...temporalDiff ? { temporalDiff } : {}
           };
         }
         if (nowMs3() >= deadline) {
@@ -53197,6 +53783,98 @@ ${optionLines.join("\n")}`);
         await safeCancel(runtime, cancelCapture);
       }
     }
+  }
+  async function pollCapturedFrame(runtime, width, height, reason, timeoutMs, cancelled, cancelCapture) {
+    const nowMs3 = () => runtime.nowSeconds ? runtime.nowSeconds() * 1e3 : Date.now();
+    const deadline = nowMs3() + timeoutMs;
+    const maxPolls = Math.max(4, Math.ceil(timeoutMs / 16) + 4);
+    let settled = false;
+    try {
+      for (let poll = 0; poll < maxPolls; poll++) {
+        if (cancelled?.()) return null;
+        let pollRaw;
+        try {
+          pollRaw = await runtime.call(POLL_PATH, []);
+        } catch {
+          return null;
+        }
+        const state = parseJson(pollRaw);
+        if (!state || state.status === "failed" || state.status === "cancelled" || state.status === "idle") {
+          settled = true;
+          return null;
+        }
+        if (state.status === "done") {
+          settled = true;
+          if (!state.base64) return null;
+          const temporalDiff = parseTemporalDiff(state.temporalDiff);
+          return {
+            mimeType: state.mimeType === "image/png" ? "image/png" : "image/jpeg",
+            base64: state.base64,
+            width: typeof state.width === "number" ? state.width : width,
+            height: typeof state.height === "number" ? state.height : height,
+            reason: state.reason || reason || void 0,
+            ...typeof state.capturedAtMs === "number" && Number.isFinite(state.capturedAtMs) ? { capturedAtMs: state.capturedAtMs } : {},
+            ...temporalDiff ? { temporalDiff } : {}
+          };
+        }
+        if (nowMs3() >= deadline) return null;
+        try {
+          await runtime.waitFrames(1);
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    } finally {
+      if (!settled) {
+        await safeCancel(runtime, cancelCapture);
+      }
+    }
+  }
+  async function captureTemporalPair(runtime, options = {}, cancelled, cancelCapture) {
+    if (cancelled?.()) return null;
+    const before = await captureSmallFrame(runtime, options, cancelled, cancelCapture);
+    if (!before || cancelled?.()) return null;
+    const gapMs = Math.min(600, Math.max(120, Math.floor(options.gapMs ?? 200)));
+    try {
+      if (options.gapFrames && options.gapFrames > 0) {
+        await runtime.waitFrames(Math.min(60, Math.floor(options.gapFrames)));
+      } else if (runtime.waitSeconds) {
+        await runtime.waitSeconds(gapMs / 1e3);
+      } else {
+        await runtime.waitFrames(Math.max(2, Math.round(gapMs / 16.67)));
+      }
+    } catch {
+      return null;
+    }
+    if (cancelled?.()) return null;
+    const width = Math.floor(options.width ?? 384);
+    const height = Math.floor(options.height ?? 216);
+    const jpegQuality = Math.floor(options.jpegQuality ?? 60);
+    const reason = options.reason ?? "";
+    const includeOverlayUi = options.includeOverlayUi ?? (reason === "modal_ui" || reason === "non_gameplay_map");
+    const timeoutMs = Math.min(5e3, Math.max(50, Math.floor(options.timeoutMs ?? 1500)));
+    let begin = null;
+    try {
+      begin = parseJson(await runtime.call(BEGIN_TEMPORAL_FOLLOWUP_PATH, [
+        width,
+        height,
+        jpegQuality,
+        reason,
+        includeOverlayUi,
+        Math.min(gapMs, 150)
+      ]));
+    } catch {
+      return null;
+    }
+    if (!begin?.ok) return null;
+    const after = await pollCapturedFrame(runtime, width, height, reason, timeoutMs, cancelled, cancelCapture);
+    if (!after) return null;
+    return {
+      before,
+      after,
+      ...after.temporalDiff ? { diff: after.temporalDiff } : {}
+    };
   }
   async function safeCancel(runtime, cancelCapture) {
     if (cancelCapture) {
@@ -53388,6 +54066,1518 @@ ${optionLines.join("\n")}`);
     }
   };
 
+  // src/game-use/input/devices.ts
+  var HANDS_PREFIX = "CS.Pie.GameUse.PieInputHands";
+  function parseInputResult(raw) {
+    let obj = null;
+    if (raw && typeof raw === "object") {
+      obj = raw;
+    } else if (typeof raw === "string" && raw.trim()) {
+      try {
+        obj = JSON.parse(raw);
+      } catch {
+        return { ok: false, error: `invalid input response: ${raw.slice(0, 80)}` };
+      }
+    }
+    if (!obj) return { ok: false, error: "empty input response" };
+    if (obj.ok === true) return { ok: true };
+    return { ok: false, error: typeof obj.error === "string" && obj.error ? obj.error : "input rejected" };
+  }
+  function createGameUseInputDevicesApi(runtime) {
+    const callHands = async (method, args = []) => {
+      const raw = await runtime.call(`${HANDS_PREFIX}.${method}`, args);
+      return parseInputResult(raw);
+    };
+    const gamepad = {
+      stick: (stick, x, y) => callHands("GamepadStick", [stick, x, y]),
+      trigger: (trigger, value) => callHands("GamepadTrigger", [trigger, value]),
+      press: (button) => callHands("GamepadButtonPress", [button]),
+      hold: (button) => callHands("GamepadButtonHold", [button]),
+      release: (button) => callHands("GamepadButtonRelease", [button]),
+      reset: () => callHands("GamepadReset", [])
+    };
+    const touch = {
+      down: (touchId, x, y) => callHands("TouchDown", [touchId, x, y]),
+      move: (touchId, x, y) => callHands("TouchMove", [touchId, x, y]),
+      up: (touchId) => callHands("TouchUp", [touchId]),
+      tap: (touchId, x, y) => callHands("TouchTap", [touchId, x, y]),
+      swipe: (touchId, x1, y1, x2, y2, steps = 6) => callHands("TouchSwipe", [touchId, x1, y1, x2, y2, steps]),
+      async pinch(cx, cy, startRadius, endRadius, options = {}) {
+        if (![cx, cy, startRadius, endRadius].every(Number.isFinite) || startRadius < 0 || endRadius < 0) {
+          return { ok: false, error: "invalid pinch geometry" };
+        }
+        const fingerA = Math.floor(options.fingerA ?? 1);
+        const fingerB = Math.floor(options.fingerB ?? 2);
+        if (fingerA === fingerB) return { ok: false, error: "pinch requires two distinct touchIds" };
+        if (fingerA < 1 || fingerA > 10 || fingerB < 1 || fingerB > 10) {
+          return { ok: false, error: "pinch touchIds must be 1..10" };
+        }
+        const steps = Math.max(2, Math.min(30, Math.floor(options.steps ?? 6)));
+        let fingerADown = false;
+        let fingerBDown = false;
+        try {
+          const dA = await callHands("TouchDown", [fingerA, cx - startRadius, cy]);
+          if (!dA.ok) return dA;
+          fingerADown = true;
+          const dB = await callHands("TouchDown", [fingerB, cx + startRadius, cy]);
+          if (!dB.ok) return dB;
+          fingerBDown = true;
+          await runtime.waitFrames(1);
+          for (let i2 = 1; i2 <= steps; i2++) {
+            const t = i2 / steps;
+            const r = startRadius + (endRadius - startRadius) * t;
+            const mA = await callHands("TouchMove", [fingerA, cx - r, cy]);
+            if (!mA.ok) return mA;
+            const mB = await callHands("TouchMove", [fingerB, cx + r, cy]);
+            if (!mB.ok) return mB;
+            await runtime.waitFrames(1);
+          }
+          const uA = await callHands("TouchUp", [fingerA]);
+          if (uA.ok) fingerADown = false;
+          const uB = await callHands("TouchUp", [fingerB]);
+          if (uB.ok) fingerBDown = false;
+          await runtime.waitFrames(1);
+          return uA.ok && uB.ok ? { ok: true } : { ok: false, error: uA.error ?? uB.error };
+        } finally {
+          if (fingerADown) {
+            try {
+              await callHands("TouchUp", [fingerA]);
+            } catch {
+            }
+          }
+          if (fingerBDown) {
+            try {
+              await callHands("TouchUp", [fingerB]);
+            } catch {
+            }
+          }
+        }
+      },
+      cancelAll: () => callHands("TouchCancelAll", [])
+    };
+    return { gamepad, touch };
+  }
+
+  // src/game-use/loop/reactive-controller.ts
+  var BT_ACTIONS_REGISTER_PATH = "CS.Pie.GameUse.PieGameUseBehaviorActions.EnsureRegistered";
+  var BT_BIND_LEASE_PATH = "CS.Pie.GameUse.PieGameUseBehaviorActions.BindTreeToCurrentLease";
+  var BT_CREATE_PATH = "CS.Pie.PieBehaviorTreeRuntime.CreateJson";
+  var BT_START_PATH = "CS.Pie.PieBehaviorTreeRuntime.StartJson";
+  var BT_STOP_PATH = "CS.Pie.PieBehaviorTreeRuntime.StopJson";
+  var BT_DESTROY_PATH = "CS.Pie.PieBehaviorTreeRuntime.DestroyJson";
+  var BT_SET_BB_PATH = "CS.Pie.PieBehaviorTreeRuntime.SetBlackboardJson";
+  var BT_GET_BB_PATH = "CS.Pie.PieBehaviorTreeRuntime.GetBlackboardJson";
+  var BT_STATUS_PATH = "CS.Pie.PieBehaviorTreeRuntime.StatusJson";
+  var managedTreeIncarnationSeq = 0;
+  function mintManagedTreeIncarnationToken(callerLabel) {
+    managedTreeIncarnationSeq += 1;
+    const prefix = callerLabel?.trim();
+    const suffix = `inc-${managedTreeIncarnationSeq}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    return prefix ? `${prefix}#${suffix}` : `dualrate-${suffix}`;
+  }
+  function toTypedBlackboardEntries(values) {
+    const entries = [];
+    for (const [key, raw] of Object.entries(values)) {
+      if (!key.trim()) continue;
+      if (raw === null || raw === void 0) {
+        entries.push({ key, type: "null" });
+      } else if (typeof raw === "boolean") {
+        entries.push({ key, type: "bool", boolValue: raw });
+      } else if (typeof raw === "number") {
+        if (!Number.isFinite(raw)) continue;
+        entries.push({ key, type: "number", numberValue: raw });
+      } else if (typeof raw === "string") {
+        entries.push({ key, type: "string", stringValue: raw });
+      } else {
+        entries.push({ key, type: "json", jsonValue: JSON.stringify(raw) });
+      }
+    }
+    return entries;
+  }
+  function parseJsonRecord(raw) {
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+    if (typeof raw === "string" && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed;
+        }
+      } catch {
+        return { ok: false, raw: raw.slice(0, 200) };
+      }
+    }
+    return {};
+  }
+  function createGameUseBehaviorApi(runtime) {
+    const ensureActionsRegistered = async () => {
+      try {
+        const res = parseJsonRecord(await runtime.call(BT_ACTIONS_REGISTER_PATH, []));
+        if (res.ok === true) return { ok: true };
+        return { ok: false, error: typeof res.error === "string" ? res.error : "register actions failed" };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    };
+    return {
+      ensureActionsRegistered,
+      async createTree(spec) {
+        const reg = await ensureActionsRegistered();
+        if (!reg.ok) {
+          throw new Error(`Failed to register Game-Use behavior actions: ${reg.error ?? "unknown error"}`);
+        }
+        const wantStart = spec.start ?? true;
+        const requireLease = spec.requireInputLease ?? true;
+        const txOwnerToken = spec.ownerToken?.trim() || `bt-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const rollbackCreated = async () => {
+          try {
+            await runtime.call(BT_DESTROY_PATH, [JSON.stringify({ treeId: spec.treeId, expectedOwnerToken: txOwnerToken })]);
+          } catch {
+          }
+        };
+        const payload = {
+          treeId: spec.treeId,
+          name: spec.name ?? spec.treeId,
+          root: spec.root,
+          blackboard: spec.blackboard ? toTypedBlackboardEntries(spec.blackboard) : [],
+          // Create stopped first so failed validation / replaceExisting:false never authorizes
+          // or disturbs a pre-existing tree; bind lease strictly after creation succeeds, then start.
+          start: false,
+          replaceExisting: spec.replaceExisting ?? true,
+          ownerToken: txOwnerToken
+        };
+        const created = parseJsonRecord(await runtime.call(BT_CREATE_PATH, [JSON.stringify(payload)]));
+        if (created.ok === false) {
+          throw new Error(`Failed to create behavior tree "${spec.treeId}": ${String(created.error ?? "unknown error")}`);
+        }
+        try {
+          const bindRes = parseJsonRecord(await runtime.call(BT_BIND_LEASE_PATH, [spec.treeId, txOwnerToken]));
+          if (bindRes.ok === false) {
+            const errCode = typeof bindRes.error === "string" ? bindRes.error : "bind_failed";
+            const allowUnbound = !requireLease && (errCode === "NO_OWNED_INPUT_LEASE" || errCode === "INPUT_SYSTEM_UNAVAILABLE");
+            if (!allowUnbound) {
+              throw new Error(`Failed to bind behavior tree "${spec.treeId}" to active input lease: ${errCode}`);
+            }
+          }
+        } catch (bindErr) {
+          await rollbackCreated();
+          throw bindErr;
+        }
+        if (wantStart) {
+          try {
+            const started = parseJsonRecord(await runtime.call(BT_START_PATH, [JSON.stringify({ treeId: spec.treeId, expectedOwnerToken: txOwnerToken })]));
+            if (started.ok === false || typeof started.skipped === "string") {
+              throw new Error(`Failed to start behavior tree "${spec.treeId}": ${String(started.skipped ?? started.error ?? "start_rejected")}`);
+            }
+            return { ...started, ownerToken: txOwnerToken };
+          } catch (startErr) {
+            await rollbackCreated();
+            throw startErr;
+          }
+        }
+        return { ...created, ownerToken: txOwnerToken };
+      },
+      async startTree(treeId, expectedOwnerToken) {
+        const payload = expectedOwnerToken ? { treeId, expectedOwnerToken } : { treeId };
+        return parseJsonRecord(await runtime.call(BT_START_PATH, [JSON.stringify(payload)]));
+      },
+      async stopTree(treeId, expectedOwnerToken) {
+        const payload = expectedOwnerToken ? { treeId, expectedOwnerToken } : { treeId };
+        return parseJsonRecord(await runtime.call(BT_STOP_PATH, [JSON.stringify(payload)]));
+      },
+      async destroyTree(treeId, expectedOwnerToken) {
+        const payload = expectedOwnerToken ? { treeId, expectedOwnerToken } : { treeId };
+        return parseJsonRecord(await runtime.call(BT_DESTROY_PATH, [JSON.stringify(payload)]));
+      },
+      async setBlackboard(treeId, values, expectedOwnerToken) {
+        const entries = toTypedBlackboardEntries(values);
+        const payload = expectedOwnerToken ? { treeId, entries, expectedOwnerToken } : { treeId, entries };
+        return parseJsonRecord(await runtime.call(BT_SET_BB_PATH, [JSON.stringify(payload)]));
+      },
+      async getBlackboard(treeId) {
+        return parseJsonRecord(await runtime.call(BT_GET_BB_PATH, [JSON.stringify({ treeId })]));
+      },
+      async status(treeId) {
+        return parseJsonRecord(await runtime.call(BT_STATUS_PATH, [JSON.stringify(treeId ? { treeId } : {})]));
+      }
+    };
+  }
+  function createCancelToken() {
+    let isCancelled = false;
+    const listeners = /* @__PURE__ */ new Set();
+    return {
+      token: {
+        get cancelled() {
+          return isCancelled;
+        },
+        onCancel(listener) {
+          if (isCancelled) {
+            listener();
+            return () => {
+            };
+          }
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        }
+      },
+      cancel() {
+        if (isCancelled) return;
+        isCancelled = true;
+        for (const listener of [...listeners]) {
+          try {
+            listener();
+          } catch {
+          }
+        }
+        listeners.clear();
+      }
+    };
+  }
+  function sanitizeVisualForRecord(frame) {
+    return {
+      ...frame,
+      base64: `<omitted:${frame.base64.length} chars>`
+    };
+  }
+  async function runDualRateEpisode(options) {
+    const { harness, decider, surface, clock } = options;
+    const episode = options.episode ?? "dual-rate";
+    const reactiveHz = Math.min(120, Math.max(5, harness.reactiveHz ?? 60));
+    const tacticalHz = Math.min(10, Math.max(0.1, harness.tacticalHz ?? 1));
+    const reactiveDt = 1 / reactiveHz;
+    const tacticalInterval = 1 / tacticalHz;
+    const maxStalenessMs = Math.max(50, harness.maxStalenessMs ?? 1500);
+    const maxSeconds = Math.max(0.1, options.maxSeconds ?? 60);
+    const blackboard = { ...harness.initialBlackboard ?? {} };
+    const recent = [];
+    const startedAt = clock.t;
+    let lastTickAt = startedAt;
+    let lastTacticalAt = -Infinity;
+    let reactiveTicks = 0;
+    let tacticalDecisions = 0;
+    let tacticalInFlightTicks = 0;
+    let reactivePreemptions = 0;
+    let staleDirectivesDropped = 0;
+    let maxReactiveGapMs = 0;
+    let totalTacticalLatencyMs = 0;
+    let nextGeneration = 0;
+    let activeDirective = null;
+    let managedTreeId = null;
+    let managedTreeOwnerToken = "";
+    let managedTreeCreated = false;
+    let inFlight = null;
+    const syncBlackboardToTree = async (patch) => {
+      if (!managedTreeId || !options.behaviorTree) return;
+      const keys = Object.keys(patch);
+      if (!keys.length) return;
+      await options.behaviorTree.api.setBlackboard(managedTreeId, patch, managedTreeOwnerToken || void 0);
+    };
+    const cancelInFlight = () => {
+      if (inFlight && !inFlight.settled) {
+        inFlight.cancel();
+      }
+    };
+    const finish = async (outcome, note, evidence) => {
+      cancelInFlight();
+      if (options.watch) await options.watch.sample();
+      const findings = options.watch ? options.watch.findings() : void 0;
+      return {
+        outcome,
+        note,
+        evidence,
+        decisions: tacticalDecisions,
+        seconds: Math.max(0, clock.t - startedAt),
+        ...findings?.length ? { findings } : {},
+        lastDirective: activeDirective,
+        metrics: {
+          reactiveTicks,
+          tacticalDecisions,
+          tacticalInFlightTicks,
+          reactivePreemptions,
+          staleDirectivesDropped,
+          maxReactiveGapMs: Math.round(maxReactiveGapMs * 100) / 100,
+          avgTacticalLatencyMs: tacticalDecisions > 0 ? Math.round(totalTacticalLatencyMs / tacticalDecisions * 100) / 100 : 0
+        }
+      };
+    };
+    try {
+      if (options.behaviorTree) {
+        managedTreeId = options.behaviorTree.spec.treeId;
+        managedTreeOwnerToken = options.behaviorTree.incarnationToken?.trim() || mintManagedTreeIncarnationToken(options.behaviorTree.spec.ownerToken);
+        await options.behaviorTree.api.createTree({
+          ...options.behaviorTree.spec,
+          ownerToken: managedTreeOwnerToken,
+          blackboard: {
+            ...blackboard,
+            ...options.behaviorTree.spec.blackboard ?? {}
+          }
+        });
+        managedTreeCreated = true;
+      }
+      if (harness.setup) await harness.setup(surface);
+      for (; ; ) {
+        if (options.cancelled?.()) return await finish("cancelled", "cancelled by request", {});
+        const tickStart = clock.t;
+        const actualDt = reactiveTicks > 0 ? Math.max(0, tickStart - lastTickAt) : reactiveDt;
+        const gapMs = (tickStart - lastTickAt) * 1e3;
+        if (reactiveTicks > 0 && gapMs > maxReactiveGapMs) maxReactiveGapMs = gapMs;
+        lastTickAt = tickStart;
+        if (options.watch) await options.watch.sample();
+        const obs = await harness.observeFast(surface, tickStart);
+        if (options.cancelled?.()) return await finish("cancelled", "cancelled by request", {});
+        const now = clock.t;
+        const status = harness.status(obs);
+        if (status.state !== "running") {
+          return await finish(status.state === "done" ? "done" : "failed", status.note ?? "", status.evidence ?? {});
+        }
+        if (now - startedAt >= maxSeconds) {
+          return await finish("stalled", `time limit at ${Math.round(now - startedAt)}s`, {});
+        }
+        if (inFlight?.settled) {
+          const done = inFlight;
+          inFlight = null;
+          if (!done.error && done.answer && !done.request.cancelToken?.cancelled) {
+            const latencyMs = Math.max(0, (now - done.askedAt) * 1e3);
+            tacticalDecisions++;
+            totalTacticalLatencyMs += latencyMs;
+            const invalid = validChoice(done.request, done.answer.choice, done.answer.input);
+            const chosenInput = invalid ? void 0 : normalizeDecisionInput(done.request.options[done.answer.choice], done.answer.input);
+            const staleByTime = latencyMs > maxStalenessMs;
+            const staleByState = !invalid && harness.isDirectiveStillValid ? !harness.isDirectiveStillValid(done.askedObs, obs, done.answer.choice) : false;
+            const stale = staleByTime || staleByState;
+            const recordRequest = {
+              ...done.request,
+              ...done.request.visual ? { visual: sanitizeVisualForRecord(done.request.visual) } : {},
+              ...done.request.visualHistory?.length ? { visualHistory: done.request.visualHistory.map(sanitizeVisualForRecord) } : {}
+            };
+            const recordResponse = {
+              model: done.answer.model ?? decider.kind,
+              ...done.answer.usage ? { usage: done.answer.usage } : {},
+              ...done.answer.source ? { source: done.answer.source } : {},
+              ...done.answer.cached !== void 0 ? { cached: done.answer.cached } : {},
+              ...done.answer.reason ? { reason: done.answer.reason } : {},
+              ...chosenInput !== void 0 ? { input: chosenInput } : {}
+            };
+            if (invalid) {
+              options.onDecision?.({
+                call: tacticalDecisions,
+                episode,
+                t: done.askedAt,
+                wall: done.askedWall,
+                options: [...done.legalNames],
+                request: recordRequest,
+                latencyS: latencyMs / 1e3,
+                response: { ...recordResponse, reason: invalid },
+                appliedT: now,
+                chosen: done.answer.choice,
+                action: "invalid",
+                running: activeDirective?.choice ?? null
+              });
+            } else if (stale) {
+              staleDirectivesDropped++;
+              options.onDecision?.({
+                call: tacticalDecisions,
+                episode,
+                t: done.askedAt,
+                wall: done.askedWall,
+                options: [...done.legalNames],
+                request: recordRequest,
+                latencyS: latencyMs / 1e3,
+                response: recordResponse,
+                appliedT: now,
+                chosen: done.answer.choice,
+                action: staleByState ? "dropped:stale-state" : "dropped:stale-latency",
+                running: activeDirective?.choice ?? null
+              });
+            } else {
+              const prevChoice = activeDirective?.choice ?? null;
+              activeDirective = {
+                choice: done.answer.choice,
+                ...chosenInput !== void 0 ? { input: chosenInput } : {},
+                generation: done.generation,
+                issuedAt: done.askedAt,
+                committedAt: now,
+                ...done.answer.reason ? { reason: done.answer.reason } : {}
+              };
+              blackboard["tactical.directive"] = activeDirective.choice;
+              blackboard["tactical.generation"] = activeDirective.generation;
+              blackboard["tactical.updatedAt"] = now;
+              blackboard["tactical.input"] = chosenInput ?? null;
+              const extraPatch = harness.applyTacticalDirective?.(activeDirective, obs, blackboard);
+              const mergedPatch = {
+                "tactical.directive": activeDirective.choice,
+                "tactical.generation": activeDirective.generation,
+                "tactical.updatedAt": now,
+                "tactical.input": chosenInput ?? null,
+                ...extraPatch ?? {}
+              };
+              for (const [k, v] of Object.entries(extraPatch ?? {})) {
+                blackboard[k] = v;
+              }
+              await syncBlackboardToTree(mergedPatch);
+              recent.push({
+                option: activeDirective.choice,
+                worked: true,
+                ...chosenInput !== void 0 ? { input: chosenInput } : {}
+              });
+              options.onDecision?.({
+                call: tacticalDecisions,
+                episode,
+                t: done.askedAt,
+                wall: done.askedWall,
+                options: [...done.legalNames],
+                request: recordRequest,
+                latencyS: latencyMs / 1e3,
+                response: recordResponse,
+                appliedT: now,
+                chosen: done.answer.choice,
+                action: prevChoice === null ? "started" : prevChoice === done.answer.choice ? "kept" : "switched",
+                running: activeDirective.choice
+              });
+            }
+          }
+        }
+        if (!inFlight && now - lastTacticalAt >= tacticalInterval) {
+          const legal = harness.tacticalOptions(obs, blackboard);
+          if (legal.length > 0) {
+            lastTacticalAt = now;
+            const optionFacts = {};
+            for (const opt of legal) {
+              optionFacts[opt.name] = {
+                description: opt.description,
+                facts: opt.facts,
+                ...opt.inputHint ? { inputHint: opt.inputHint } : {},
+                ...opt.inputRequired ? { inputRequired: true } : {}
+              };
+            }
+            const publicObs = Object.fromEntries(Object.entries(obs).filter(([k]) => !k.startsWith("_")));
+            const { token, cancel } = createCancelToken();
+            const generation = ++nextGeneration;
+            const baseRequest = {
+              goal: harness.goal,
+              situation: publicObs,
+              options: optionFacts,
+              nowDoing: activeDirective ? { option: activeDirective.choice, since: activeDirective.committedAt, working: true } : null,
+              recent: recent.slice(-5),
+              plan: null,
+              askedAt: Date.now() / 1e3,
+              cancelToken: token
+            };
+            const handle = {
+              generation,
+              askedAt: now,
+              askedWall: Date.now() / 1e3,
+              askedObs: obs,
+              legalNames: legal.map((o) => o.name),
+              request: baseRequest,
+              cancel,
+              settled: false
+            };
+            inFlight = handle;
+            void (async () => {
+              try {
+                let req = baseRequest;
+                if (harness.visual) {
+                  const rawVisual = await harness.visual(obs);
+                  if (token.cancelled || options.cancelled?.()) {
+                    handle.error = new Error("tactical visual cancelled");
+                    handle.settled = true;
+                    return;
+                  }
+                  let visual;
+                  let visualHistory;
+                  if (rawVisual && typeof rawVisual === "object") {
+                    if ("frame" in rawVisual && rawVisual.frame) {
+                      visual = rawVisual.frame;
+                      visualHistory = rawVisual.history;
+                    } else if ("base64" in rawVisual && rawVisual.base64) {
+                      visual = rawVisual;
+                    }
+                  }
+                  if (visual || visualHistory?.length) {
+                    req = {
+                      ...baseRequest,
+                      ...visual ? { visual } : {},
+                      ...visualHistory?.length ? { visualHistory } : {}
+                    };
+                    handle.request = req;
+                  }
+                }
+                if (token.cancelled || options.cancelled?.()) {
+                  handle.error = new Error("tactical decision cancelled");
+                  handle.settled = true;
+                  return;
+                }
+                const ans = await decider.decide(req);
+                if (token.cancelled || options.cancelled?.()) {
+                  handle.error = new Error("tactical decision cancelled");
+                  handle.settled = true;
+                  return;
+                }
+                handle.answer = ans;
+                handle.settled = true;
+              } catch (err) {
+                handle.error = err;
+                handle.settled = true;
+              }
+            })();
+          }
+        }
+        if (options.cancelled?.()) return await finish("cancelled", "cancelled by request", {});
+        if (inFlight && !inFlight.settled) tacticalInFlightTicks++;
+        reactiveTicks++;
+        const tickResult = await harness.reactiveTick({
+          obs,
+          directive: activeDirective,
+          blackboard,
+          surface,
+          dt: actualDt,
+          t: now
+        });
+        if (tickResult?.preempted) reactivePreemptions++;
+        if (tickResult?.blackboardPatch) {
+          for (const [k, v] of Object.entries(tickResult.blackboardPatch)) {
+            blackboard[k] = v;
+          }
+          await syncBlackboardToTree(tickResult.blackboardPatch);
+        }
+        const remainingWait = tickStart + reactiveDt - clock.t;
+        await clock.wait(remainingWait > 0 ? remainingWait : 0);
+      }
+    } finally {
+      cancelInFlight();
+      if (managedTreeId && options.behaviorTree) {
+        if (options.behaviorTree.teardown) {
+          try {
+            await options.behaviorTree.teardown(managedTreeId, managedTreeOwnerToken);
+          } catch {
+          }
+        } else if (managedTreeCreated) {
+          try {
+            await options.behaviorTree.api.stopTree(managedTreeId, managedTreeOwnerToken);
+          } catch {
+          }
+          try {
+            await options.behaviorTree.api.destroyTree(managedTreeId, managedTreeOwnerToken);
+          } catch {
+          }
+        }
+      }
+    }
+  }
+
+  // src/game-use/sediment/skill-library.ts
+  function readRequestField(request, field) {
+    if (field === "$plan.step") {
+      return request.plan?.now?.step ?? null;
+    }
+    if (!Object.hasOwn(request.situation, field)) return void 0;
+    return request.situation[field];
+  }
+  function matchesPredicate(request, pred) {
+    const actual = readRequestField(request, pred.field);
+    switch (pred.op) {
+      case "exists":
+        return actual !== void 0 && actual !== null;
+      case "eq":
+        return actual !== void 0 && pred.value !== void 0 && actual === pred.value;
+      case "neq":
+        return actual !== void 0 && pred.value !== void 0 && actual !== pred.value;
+      case "lte":
+        return typeof actual === "number" && typeof pred.value === "number" && Number.isFinite(pred.value) && actual <= pred.value;
+      case "lt":
+        return typeof actual === "number" && typeof pred.value === "number" && Number.isFinite(pred.value) && actual < pred.value;
+      case "gte":
+        return typeof actual === "number" && typeof pred.value === "number" && Number.isFinite(pred.value) && actual >= pred.value;
+      case "gt":
+        return typeof actual === "number" && typeof pred.value === "number" && Number.isFinite(pred.value) && actual > pred.value;
+      default:
+        return false;
+    }
+  }
+  function matchesAllConditions(request, conditions) {
+    for (const cond of conditions) {
+      if (!matchesPredicate(request, cond)) return false;
+    }
+    return true;
+  }
+  function evaluateOptionExtremum(request, rule) {
+    let bestName = null;
+    let bestVal = rule.direction === "min" ? Infinity : -Infinity;
+    let tie = false;
+    for (const [name, opt] of Object.entries(request.options)) {
+      if (rule.optionPrefix && !name.startsWith(rule.optionPrefix)) continue;
+      const raw = opt?.facts?.[rule.factKey];
+      if (typeof raw !== "number" || !Number.isFinite(raw)) continue;
+      if (bestName === null) {
+        bestName = name;
+        bestVal = raw;
+        tie = false;
+        continue;
+      }
+      if (raw === bestVal) {
+        tie = true;
+      } else if (rule.direction === "min" ? raw < bestVal : raw > bestVal) {
+        bestName = name;
+        bestVal = raw;
+        tie = false;
+      }
+    }
+    if (!bestName || tie) return null;
+    return bestName;
+  }
+  function evaluateRule(request, rule) {
+    if (!rule || !Array.isArray(rule.conditions) || !matchesAllConditions(request, rule.conditions)) return null;
+    if (rule.kind === "state_choice") {
+      if (typeof rule.choice !== "string" || !rule.choice) return null;
+      if (validChoice(request, rule.choice, rule.input) !== null) return null;
+      return rule.input !== void 0 ? { choice: rule.choice, input: rule.input } : rule.choice;
+    }
+    if (rule.kind === "option_extremum") {
+      if (rule.direction !== "min" && rule.direction !== "max") return null;
+      const choice = evaluateOptionExtremum(request, rule);
+      if (!choice || validChoice(request, choice) !== null) return null;
+      return choice;
+    }
+    return null;
+  }
+  function compileSkillToPolicy(skill) {
+    return (request) => {
+      if (skill.skipOnVisual && (request.visual || request.visualHistory?.length)) {
+        return null;
+      }
+      for (const rule of skill.rules) {
+        const ans = evaluateRule(request, rule);
+        if (ans !== null) return ans;
+      }
+      return null;
+    };
+  }
+  function compileSkillLibraryToPolicy(library) {
+    const compiled = library.skills.map((skill) => compileSkillToPolicy(skill));
+    return (request) => {
+      for (const policy of compiled) {
+        const ans = policy(request);
+        if (ans !== null && ans !== void 0) return ans;
+      }
+      return null;
+    };
+  }
+  function predicateKey(p) {
+    return `${p.field}|${p.op}|${JSON.stringify(p.value ?? null)}`;
+  }
+  function extractCandidatePredicates(rows) {
+    const seen = /* @__PURE__ */ new Set();
+    const preds = [];
+    const numericByField = /* @__PURE__ */ new Map();
+    const add = (p) => {
+      const k = predicateKey(p);
+      if (seen.has(k)) return;
+      seen.add(k);
+      preds.push(p);
+    };
+    for (const row of rows) {
+      const step = row.request.plan?.now?.step;
+      if (typeof step === "string" && step) {
+        add({ field: "$plan.step", op: "eq", value: step });
+      }
+      for (const [field, val] of Object.entries(row.request.situation)) {
+        if (typeof val === "boolean" || typeof val === "string" || val === null) {
+          add({ field, op: "eq", value: val });
+        } else if (typeof val === "number" && Number.isFinite(val)) {
+          let list2 = numericByField.get(field);
+          if (!list2) {
+            list2 = [];
+            numericByField.set(field, list2);
+          }
+          list2.push(val);
+        }
+      }
+    }
+    for (const [field, rawVals] of numericByField.entries()) {
+      const unique = [...new Set(rawVals)].sort((a, b) => a - b);
+      if (unique.length <= 6) {
+        for (const v of unique) add({ field, op: "eq", value: v });
+      }
+      if (unique.length >= 2) {
+        const step = Math.max(1, Math.floor((unique.length - 1) / 6));
+        for (let i2 = 0; i2 < unique.length - 1; i2 += step) {
+          const mid = Math.round((unique[i2] + unique[i2 + 1]) / 2 * 1e3) / 1e3;
+          add({ field, op: "lte", value: mid });
+          add({ field, op: "gt", value: mid });
+        }
+      }
+    }
+    return preds;
+  }
+  function collectNumericOptionFactKeys(rows) {
+    const keys = /* @__PURE__ */ new Set();
+    for (const row of rows) {
+      for (const opt of Object.values(row.request.options)) {
+        for (const [k, v] of Object.entries(opt?.facts ?? {})) {
+          if (typeof v === "number" && Number.isFinite(v)) keys.add(k);
+        }
+      }
+    }
+    return [...keys].sort();
+  }
+  function mineSkillFromTraces(records, options = {}) {
+    const minPrecision = Math.min(1, Math.max(0.5, options.minPrecision ?? 0.95));
+    const minSupport = Math.max(1, Math.floor(options.minSupport ?? 2));
+    const maxRules = Math.max(1, Math.floor(options.maxRules ?? 24));
+    const skipVisualRows = options.skipVisualRows ?? true;
+    const skipOnVisual = options.skipOnVisual ?? true;
+    const trainingRows = records.filter((r) => {
+      if (!r || typeof r.chosen !== "string" || !r.chosen) return false;
+      if (skipVisualRows && (r.request.visual || r.request.visualHistory?.length)) return false;
+      const recInput = typeof r.response?.input === "string" ? r.response.input : void 0;
+      return validChoice(r.request, r.chosen, recInput) === null;
+    });
+    const stateRules = [];
+    const extremumRules = [];
+    const uncovered = new Set(trainingRows.map((_, i2) => i2));
+    let ruleSeq = 0;
+    const candidatePreds = extractCandidatePredicates(trainingRows);
+    const allConditionSets = [
+      ...candidatePreds.map((p) => [p])
+    ];
+    const cappedForPairs = candidatePreds.slice(0, 28);
+    for (let i2 = 0; i2 < cappedForPairs.length; i2++) {
+      for (let j = i2 + 1; j < cappedForPairs.length; j++) {
+        if (cappedForPairs[i2].field === cappedForPairs[j].field) continue;
+        allConditionSets.push([cappedForPairs[i2], cappedForPairs[j]]);
+      }
+    }
+    while (uncovered.size >= minSupport && stateRules.length < maxRules) {
+      let best = null;
+      for (const conds of allConditionSets) {
+        const matchedIdx = [];
+        const counts = /* @__PURE__ */ new Map();
+        for (const idx of uncovered) {
+          const row = trainingRows[idx];
+          if (!matchesAllConditions(row.request, conds)) continue;
+          matchedIdx.push(idx);
+          const rawRecInput = typeof row.response?.input === "string" ? row.response.input : void 0;
+          const recInput = normalizeDecisionInput(row.request.options[row.chosen], rawRecInput);
+          const key = `${row.chosen}\0${recInput ?? ""}`;
+          const cur = counts.get(key);
+          if (cur) cur.count++;
+          else counts.set(key, { choice: row.chosen, ...recInput !== void 0 ? { input: recInput } : {}, count: 1 });
+        }
+        if (matchedIdx.length < minSupport) continue;
+        for (const entry of counts.values()) {
+          if (entry.count < minSupport) continue;
+          let applicable = 0;
+          let agreed = 0;
+          const firedIds = [];
+          for (const idx of matchedIdx) {
+            const row = trainingRows[idx];
+            if (validChoice(row.request, entry.choice, entry.input) !== null) continue;
+            applicable++;
+            firedIds.push(idx);
+            const rawRowInput = typeof row.response?.input === "string" ? row.response.input : void 0;
+            const rowInput = normalizeDecisionInput(row.request.options[row.chosen], rawRowInput);
+            if (row.chosen === entry.choice && rowInput === entry.input) {
+              agreed++;
+            }
+          }
+          if (agreed < minSupport || applicable === 0) continue;
+          const precision = agreed / applicable;
+          if (precision < minPrecision) continue;
+          const score = precision * 1e3 + agreed * 10 - conds.length * 0.5;
+          if (!best || score > best.score) {
+            best = {
+              conditions: conds,
+              choice: entry.choice,
+              ...entry.input !== void 0 ? { input: entry.input } : {},
+              support: agreed,
+              totalMatched: applicable,
+              precision,
+              matchedUncovered: firedIds,
+              score
+            };
+          }
+        }
+      }
+      if (!best) break;
+      stateRules.push({
+        kind: "state_choice",
+        id: `r${++ruleSeq}`,
+        conditions: best.conditions,
+        choice: best.choice,
+        ...best.input !== void 0 ? { input: best.input } : {},
+        support: best.support,
+        precision: Math.round(best.precision * 1e4) / 1e4
+      });
+      for (const idx of best.matchedUncovered) uncovered.delete(idx);
+    }
+    const numericFactKeys = collectNumericOptionFactKeys(trainingRows);
+    const extremumConds = [[], ...candidatePreds.slice(0, 20).map((p) => [p])];
+    while (uncovered.size >= minSupport && stateRules.length + extremumRules.length < maxRules) {
+      let bestExt = null;
+      for (const factKey of numericFactKeys) {
+        for (const direction of ["min", "max"]) {
+          for (const conds of extremumConds) {
+            const probe = {
+              kind: "option_extremum",
+              id: "probe",
+              conditions: conds,
+              factKey,
+              direction,
+              support: 0,
+              precision: 0
+            };
+            let applicable = 0;
+            let agreed = 0;
+            const firedIds = [];
+            for (const idx of uncovered) {
+              const row = trainingRows[idx];
+              if (!matchesAllConditions(row.request, conds)) continue;
+              const predicted = evaluateOptionExtremum(row.request, probe);
+              if (!predicted) continue;
+              if (validChoice(row.request, predicted) !== null) continue;
+              applicable++;
+              firedIds.push(idx);
+              const rawRowInput = typeof row.response?.input === "string" ? row.response.input : void 0;
+              const rowInput = normalizeDecisionInput(row.request.options[row.chosen], rawRowInput);
+              if (predicted === row.chosen && rowInput === void 0) {
+                agreed++;
+              }
+            }
+            if (agreed < minSupport || applicable === 0) continue;
+            const precision = agreed / applicable;
+            if (precision < minPrecision) continue;
+            const score = precision * 1e3 + agreed * 10 - conds.length * 0.5;
+            if (!bestExt || score > bestExt.score) {
+              bestExt = {
+                factKey,
+                direction,
+                conditions: conds,
+                support: agreed,
+                precision,
+                matchedUncovered: firedIds,
+                score
+              };
+            }
+          }
+        }
+      }
+      if (!bestExt) break;
+      extremumRules.push({
+        kind: "option_extremum",
+        id: `r${++ruleSeq}`,
+        conditions: bestExt.conditions,
+        factKey: bestExt.factKey,
+        direction: bestExt.direction,
+        support: bestExt.support,
+        precision: Math.round(bestExt.precision * 1e4) / 1e4
+      });
+      for (const idx of bestExt.matchedUncovered) uncovered.delete(idx);
+    }
+    return {
+      id: options.id ?? `skill-${Date.now()}`,
+      name: options.name ?? "Sedimented Skill",
+      version: 1,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      sourceTraceCount: trainingRows.length,
+      skipOnVisual,
+      rules: [...stateRules, ...extremumRules]
+    };
+  }
+  function createSkillLibrary(initialSkills = []) {
+    return {
+      schema: "pie.game-use.skill-library.v1",
+      version: initialSkills.length > 0 ? 1 : 0,
+      skills: [...initialSkills],
+      history: []
+    };
+  }
+  function promoteSkillWithGate(library, candidate, params) {
+    const gates = params.gates ?? {};
+    const rawMinAgreement = gates.minAgreement ?? 0.95;
+    const rawMaxInvalid = gates.maxInvalid ?? 0;
+    const rawMaxRegressionDrop = gates.maxRegressionDrop ?? 0;
+    const rawMaxRegressionCoverageDrop = gates.maxRegressionCoverageDrop ?? 0;
+    const requireCoverageGain = gates.requireCoverageGain ?? false;
+    const rawMinCovered = gates.minCovered ?? 1;
+    const baselinePolicy = compileSkillLibraryToPolicy(library);
+    const baselineTrainingEval = evaluatePolicyOnTrace(params.trainingTrace, baselinePolicy);
+    const baselineRegressionEval = params.regressionTrace ? evaluatePolicyOnTrace(params.regressionTrace, baselinePolicy) : void 0;
+    const gateErrors = [];
+    if (typeof rawMinAgreement !== "number" || !Number.isFinite(rawMinAgreement) || rawMinAgreement < 0 || rawMinAgreement > 1) {
+      gateErrors.push(`invalid gate minAgreement=${String(rawMinAgreement)} (expected finite number in [0, 1])`);
+    }
+    if (typeof rawMaxInvalid !== "number" || !Number.isFinite(rawMaxInvalid) || rawMaxInvalid < 0) {
+      gateErrors.push(`invalid gate maxInvalid=${String(rawMaxInvalid)} (expected finite number >= 0)`);
+    }
+    if (typeof rawMaxRegressionDrop !== "number" || !Number.isFinite(rawMaxRegressionDrop) || rawMaxRegressionDrop < 0 || rawMaxRegressionDrop > 1) {
+      gateErrors.push(`invalid gate maxRegressionDrop=${String(rawMaxRegressionDrop)} (expected finite number in [0, 1])`);
+    }
+    if (typeof rawMaxRegressionCoverageDrop !== "number" || !Number.isFinite(rawMaxRegressionCoverageDrop) || rawMaxRegressionCoverageDrop < 0) {
+      gateErrors.push(`invalid gate maxRegressionCoverageDrop=${String(rawMaxRegressionCoverageDrop)} (expected finite number >= 0)`);
+    }
+    if (typeof rawMinCovered !== "number" || !Number.isFinite(rawMinCovered) || rawMinCovered < 0) {
+      gateErrors.push(`invalid gate minCovered=${String(rawMinCovered)} (expected finite number >= 0)`);
+    }
+    if (gateErrors.length > 0) {
+      return {
+        promoted: false,
+        reasons: gateErrors,
+        library,
+        trainingEval: baselineTrainingEval,
+        baselineTrainingEval,
+        ...baselineRegressionEval ? { regressionEval: baselineRegressionEval, baselineRegressionEval } : {}
+      };
+    }
+    const minAgreement = rawMinAgreement;
+    const maxInvalid = Math.floor(rawMaxInvalid);
+    const maxRegressionDrop = rawMaxRegressionDrop;
+    const maxRegressionCoverageDrop = Math.floor(rawMaxRegressionCoverageDrop);
+    const minCovered = Math.ceil(rawMinCovered);
+    const promotedVersion = Math.max(
+      library.version + 1,
+      library.nextVersion ?? 0,
+      ...library.history.map((h) => h.version + 1)
+    );
+    const nextSkills = [
+      { ...candidate, version: promotedVersion },
+      ...library.skills.filter((s) => s.id !== candidate.id)
+    ];
+    const candidateLibrary = {
+      schema: "pie.game-use.skill-library.v1",
+      version: promotedVersion,
+      nextVersion: promotedVersion + 1,
+      skills: nextSkills,
+      history: [
+        ...library.history.slice(-15),
+        {
+          version: library.version,
+          savedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          skills: library.skills
+        }
+      ]
+    };
+    const candidatePolicy = compileSkillLibraryToPolicy(candidateLibrary);
+    const trainingEval = evaluatePolicyOnTrace(params.trainingTrace, candidatePolicy);
+    const regressionEval = params.regressionTrace ? evaluatePolicyOnTrace(params.regressionTrace, candidatePolicy) : void 0;
+    const reasons = [];
+    if (trainingEval.invalid > maxInvalid) {
+      reasons.push(`training invalid=${trainingEval.invalid} exceeds maxInvalid=${maxInvalid}`);
+    }
+    if (trainingEval.covered < minCovered) {
+      reasons.push(`training covered=${trainingEval.covered} below minCovered=${minCovered}`);
+    }
+    if (trainingEval.covered > 0 && trainingEval.agreementOnCovered < minAgreement) {
+      reasons.push(
+        `training agreementOnCovered=${trainingEval.agreementOnCovered.toFixed(3)} below minAgreement=${minAgreement.toFixed(3)}`
+      );
+    }
+    if (requireCoverageGain && trainingEval.covered <= baselineTrainingEval.covered) {
+      reasons.push(
+        `training covered=${trainingEval.covered} did not improve over baseline covered=${baselineTrainingEval.covered}`
+      );
+    }
+    if (regressionEval && baselineRegressionEval) {
+      if (regressionEval.invalid > maxInvalid) {
+        reasons.push(`regression invalid=${regressionEval.invalid} exceeds maxInvalid=${maxInvalid}`);
+      }
+      if (baselineRegressionEval.covered > 0 && regressionEval.covered + maxRegressionCoverageDrop < baselineRegressionEval.covered) {
+        reasons.push(
+          `regression coverage dropped from ${baselineRegressionEval.covered} to ${regressionEval.covered} (maxRegressionCoverageDrop=${maxRegressionCoverageDrop})`
+        );
+      }
+      if (regressionEval.covered > 0 && regressionEval.agreementOnCovered < minAgreement) {
+        reasons.push(
+          `regression agreementOnCovered=${regressionEval.agreementOnCovered.toFixed(3)} below minAgreement=${minAgreement.toFixed(3)}`
+        );
+      }
+      if (baselineRegressionEval.covered > 0 && regressionEval.covered > 0 && regressionEval.agreementOnCovered + maxRegressionDrop < baselineRegressionEval.agreementOnCovered) {
+        reasons.push(
+          `regression agreement dropped from ${baselineRegressionEval.agreementOnCovered.toFixed(3)} to ${regressionEval.agreementOnCovered.toFixed(3)}`
+        );
+      }
+    }
+    if (reasons.length > 0) {
+      return {
+        promoted: false,
+        reasons,
+        library,
+        trainingEval,
+        baselineTrainingEval,
+        ...regressionEval ? { regressionEval } : {},
+        ...baselineRegressionEval ? { baselineRegressionEval } : {}
+      };
+    }
+    return {
+      promoted: true,
+      reasons: [],
+      library: candidateLibrary,
+      trainingEval,
+      baselineTrainingEval,
+      ...regressionEval ? { regressionEval } : {},
+      ...baselineRegressionEval ? { baselineRegressionEval } : {}
+    };
+  }
+  function rollbackSkillLibrary(library, targetVersion) {
+    if (!library.history.length) {
+      if (targetVersion !== void 0 && targetVersion !== library.version) {
+        throw new Error(`SkillLibrary version ${String(targetVersion)} not found in history`);
+      }
+      return library;
+    }
+    const target = targetVersion !== void 0 ? library.history.find((h) => h.version === targetVersion) : library.history[library.history.length - 1];
+    if (!target) {
+      throw new Error(`SkillLibrary version ${String(targetVersion)} not found in history`);
+    }
+    const highWater = Math.max(library.nextVersion ?? 0, library.version + 1, ...library.history.map((h) => h.version + 1));
+    return {
+      schema: "pie.game-use.skill-library.v1",
+      version: target.version,
+      nextVersion: highWater,
+      skills: [...target.skills],
+      history: library.history.filter((h) => h.version < target.version)
+    };
+  }
+  function serializeSkillLibrary(library) {
+    return JSON.stringify(library, null, 2);
+  }
+  var VALID_PREDICATE_OPS = /* @__PURE__ */ new Set(["eq", "neq", "lte", "lt", "gte", "gt", "exists"]);
+  function validatePredicate(raw, label) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(`Invalid SkillLibrary JSON: ${label} must be an object`);
+    }
+    const rec = raw;
+    if (typeof rec.field !== "string" || !rec.field) {
+      throw new Error(`Invalid SkillLibrary JSON: ${label}.field must be a non-empty string`);
+    }
+    if (typeof rec.op !== "string" || !VALID_PREDICATE_OPS.has(rec.op)) {
+      throw new Error(`Invalid SkillLibrary JSON: unsupported predicate op "${String(rec.op)}"`);
+    }
+    const val = rec.value;
+    if (val !== void 0 && val !== null && typeof val !== "string" && typeof val !== "boolean" && (typeof val !== "number" || !Number.isFinite(val))) {
+      throw new Error(`Invalid SkillLibrary JSON: ${label}.value must be a primitive or null`);
+    }
+    if ((rec.op === "eq" || rec.op === "neq") && val === void 0) {
+      throw new Error(`Invalid SkillLibrary JSON: ${label}.value is required for operator "${rec.op}"`);
+    }
+    if ((rec.op === "lt" || rec.op === "lte" || rec.op === "gt" || rec.op === "gte") && (typeof val !== "number" || !Number.isFinite(val))) {
+      throw new Error(`Invalid SkillLibrary JSON: ${label}.value must be a finite number for operator "${rec.op}"`);
+    }
+    return {
+      field: rec.field,
+      op: rec.op,
+      ...val !== void 0 ? { value: val } : {}
+    };
+  }
+  function validateRule(raw, label) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(`Invalid SkillLibrary JSON: ${label} must be an object`);
+    }
+    const rec = raw;
+    if (!Array.isArray(rec.conditions)) {
+      throw new Error(`Invalid SkillLibrary JSON: ${label}.conditions must be an array`);
+    }
+    const conditions = rec.conditions.map((c, idx) => validatePredicate(c, `${label}.conditions[${idx}]`));
+    const id = typeof rec.id === "string" && rec.id ? rec.id : "r";
+    const support = typeof rec.support === "number" && Number.isFinite(rec.support) && rec.support >= 0 ? rec.support : 0;
+    const precision = typeof rec.precision === "number" && Number.isFinite(rec.precision) && rec.precision >= 0 && rec.precision <= 1 ? rec.precision : 0;
+    if (rec.kind === "state_choice") {
+      if (typeof rec.choice !== "string" || !rec.choice) {
+        throw new Error(`Invalid SkillLibrary JSON: ${label}.choice must be a non-empty string`);
+      }
+      if (rec.input !== void 0 && typeof rec.input !== "string") {
+        throw new Error(`Invalid SkillLibrary JSON: ${label}.input must be a string when present`);
+      }
+      return {
+        kind: "state_choice",
+        id,
+        conditions,
+        choice: rec.choice,
+        ...rec.input !== void 0 ? { input: rec.input } : {},
+        support,
+        precision
+      };
+    }
+    if (rec.kind === "option_extremum") {
+      if (typeof rec.factKey !== "string" || !rec.factKey) {
+        throw new Error(`Invalid SkillLibrary JSON: ${label}.factKey must be a non-empty string`);
+      }
+      if (rec.direction !== "min" && rec.direction !== "max") {
+        throw new Error(`Invalid SkillLibrary JSON: ${label}.direction must be "min" or "max"`);
+      }
+      if (rec.optionPrefix !== void 0 && typeof rec.optionPrefix !== "string") {
+        throw new Error(`Invalid SkillLibrary JSON: ${label}.optionPrefix must be a string when present`);
+      }
+      return {
+        kind: "option_extremum",
+        id,
+        conditions,
+        factKey: rec.factKey,
+        direction: rec.direction,
+        ...rec.optionPrefix !== void 0 ? { optionPrefix: rec.optionPrefix } : {},
+        support,
+        precision
+      };
+    }
+    throw new Error(`Invalid SkillLibrary JSON: unsupported rule kind "${String(rec.kind)}"`);
+  }
+  function validateSkill(raw, label) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(`Invalid SkillLibrary JSON: ${label} must be an object`);
+    }
+    const rec = raw;
+    if (typeof rec.id !== "string" || !rec.id) {
+      throw new Error(`Invalid SkillLibrary JSON: ${label}.id must be a non-empty string`);
+    }
+    if (!Array.isArray(rec.rules)) {
+      throw new Error(`Invalid SkillLibrary JSON: ${label}.rules must be an array`);
+    }
+    return {
+      id: rec.id,
+      name: typeof rec.name === "string" ? rec.name : rec.id,
+      version: typeof rec.version === "number" && Number.isInteger(rec.version) && rec.version >= 0 ? rec.version : 1,
+      createdAt: typeof rec.createdAt === "string" ? rec.createdAt : "",
+      sourceTraceCount: typeof rec.sourceTraceCount === "number" && Number.isFinite(rec.sourceTraceCount) ? rec.sourceTraceCount : 0,
+      skipOnVisual: typeof rec.skipOnVisual === "boolean" ? rec.skipOnVisual : true,
+      rules: rec.rules.map((r, idx) => validateRule(r, `${label}.rules[${idx}]`))
+    };
+  }
+  function parseSkillLibrary(json) {
+    const raw = JSON.parse(json);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.schema !== "pie.game-use.skill-library.v1") {
+      throw new Error("Invalid SkillLibrary JSON: expected schema pie.game-use.skill-library.v1");
+    }
+    if (!Array.isArray(raw.skills)) {
+      throw new Error("Invalid SkillLibrary JSON: missing skills array");
+    }
+    if (raw.version !== void 0 && (typeof raw.version !== "number" || !Number.isInteger(raw.version) || raw.version < 0)) {
+      throw new Error("Invalid SkillLibrary JSON: version must be a nonnegative integer");
+    }
+    const skills = raw.skills.map((s, idx) => validateSkill(s, `skills[${idx}]`));
+    const history = [];
+    if (raw.history !== void 0) {
+      if (!Array.isArray(raw.history)) {
+        throw new Error("Invalid SkillLibrary JSON: history must be an array");
+      }
+      for (let i2 = 0; i2 < raw.history.length; i2++) {
+        const snap = raw.history[i2];
+        if (!snap || typeof snap !== "object" || Array.isArray(snap) || !Array.isArray(snap.skills)) {
+          throw new Error(`Invalid SkillLibrary JSON: history[${i2}] is malformed`);
+        }
+        if (typeof snap.version !== "number" || !Number.isInteger(snap.version) || snap.version < 0) {
+          throw new Error(`Invalid SkillLibrary JSON: history[${i2}].version must be a nonnegative integer`);
+        }
+        history.push({
+          version: snap.version,
+          savedAt: typeof snap.savedAt === "string" ? snap.savedAt : "",
+          skills: snap.skills.map((s, idx) => validateSkill(s, `history[${i2}].skills[${idx}]`))
+        });
+      }
+    }
+    const nextVersion = typeof raw.nextVersion === "number" && Number.isInteger(raw.nextVersion) && raw.nextVersion >= 0 ? raw.nextVersion : void 0;
+    return {
+      schema: "pie.game-use.skill-library.v1",
+      version: typeof raw.version === "number" ? raw.version : 0,
+      ...nextVersion !== void 0 ? { nextVersion } : {},
+      skills,
+      history
+    };
+  }
+
+  // src/game-use/ui/ui-probe.ts
+  var UI_SNAPSHOT_PATH = "CS.Pie.GameUse.PieUiProbe.SnapshotJson";
+  var UI_VERIFY_TARGET_PATH = "CS.Pie.GameUse.PieUiProbe.VerifyTargetAtPoint";
+  var UI_DISPATCH_CLICK_PATH = "CS.Pie.GameUse.PieUiProbe.DispatchUiClick";
+  var UI_DISPATCH_SCROLL_PATH = "CS.Pie.GameUse.PieUiProbe.DispatchUiScroll";
+  var MOUSE_CLICK_AT_PATH = "CS.Pie.GameUse.PieInputHands.MouseClickAt";
+  var MOUSE_SCROLL_AT_PATH = "CS.Pie.GameUse.PieInputHands.MouseScrollAt";
+  var MOUSE_ACTION_STATUS_PATH = "CS.Pie.GameUse.PieInputHands.GetMouseActionStatus";
+  var MOUSE_ACTION_CANCEL_PATH = "CS.Pie.GameUse.PieInputHands.CancelMouseAction";
+  function parseJsonObject(raw) {
+    if (raw && typeof raw === "object") return raw;
+    if (typeof raw === "string" && raw.trim()) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") return parsed;
+    }
+    return {};
+  }
+  function emptyErrorSnapshot(error) {
+    return {
+      ok: false,
+      epoch: "",
+      screen: { width: 0, height: 0 },
+      backends: [],
+      truncated: false,
+      count: 0,
+      elements: [],
+      error
+    };
+  }
+  async function snapshotUi(runtime, options = {}) {
+    try {
+      const raw = await runtime.call(UI_SNAPSHOT_PATH, [JSON.stringify(options)]);
+      const parsed = parseJsonObject(raw);
+      if (parsed.ok !== true) {
+        return emptyErrorSnapshot(String(parsed.error ?? "ui snapshot failed"));
+      }
+      const elements = Array.isArray(parsed.elements) ? parsed.elements : [];
+      const screenRaw = parsed.screen && typeof parsed.screen === "object" ? parsed.screen : { width: 0, height: 0 };
+      return {
+        ok: true,
+        schema: typeof parsed.schema === "string" ? parsed.schema : "pie.ui.v1",
+        epoch: typeof parsed.epoch === "string" ? parsed.epoch : "",
+        screen: {
+          width: typeof screenRaw.width === "number" ? screenRaw.width : 0,
+          height: typeof screenRaw.height === "number" ? screenRaw.height : 0
+        },
+        backends: Array.isArray(parsed.backends) ? parsed.backends.map(String) : [],
+        truncated: parsed.truncated === true,
+        count: typeof parsed.count === "number" ? parsed.count : elements.length,
+        elements
+      };
+    } catch (error) {
+      return emptyErrorSnapshot(error instanceof Error ? error.message : String(error));
+    }
+  }
+  function findUiElements(snapshot, query = {}) {
+    if (!snapshot.ok) return [];
+    const needle = query.textContains ? query.textContains.toLowerCase() : "";
+    return snapshot.elements.filter((el) => {
+      if (query.ref && el.ref !== query.ref) return false;
+      if (query.role && el.role !== query.role) return false;
+      if (query.backend && el.backend !== query.backend) return false;
+      if (query.name && el.name !== query.name) return false;
+      if (query.scrollContainerRef && el.scrollContainerRef !== query.scrollContainerRef) return false;
+      if (query.clickableOnly && !el.clickable) return false;
+      if (query.inViewportOnly && !el.inViewport) return false;
+      if (needle) {
+        const hay = `${el.text} ${el.name} ${el.path}`.toLowerCase();
+        if (!hay.includes(needle)) return false;
+      }
+      return true;
+    });
+  }
+  function resolveTarget(snapshot, target) {
+    if (typeof target === "string") {
+      return snapshot.elements.find((el) => el.ref === target) ?? null;
+    }
+    if ("clickPoint" in target && "ref" in target && typeof target.ref === "string") {
+      return snapshot.elements.find((el) => el.ref === target.ref) ?? null;
+    }
+    return findUiElements(snapshot, target)[0] ?? null;
+  }
+  async function verifyTargetBeforeInput(runtime, el, forScroll = false) {
+    try {
+      const args = forScroll ? [el.ref, el.clickPoint.x, el.clickPoint.y, true] : [el.ref, el.clickPoint.x, el.clickPoint.y];
+      const raw = await runtime.call(UI_VERIFY_TARGET_PATH, args);
+      const res = parseJsonObject(raw);
+      if (res.ok === true) return { ok: true };
+      return { ok: false, reason: String(res.error ?? "target_verification_failed") };
+    } catch (error) {
+      return {
+        ok: false,
+        reason: error instanceof Error ? `target_verification_error:${error.message}` : "target_verification_error"
+      };
+    }
+  }
+  async function awaitGuardedMouseAction(runtime, actionId, el, timeoutReason) {
+    let settled = false;
+    const maxPollFrames = 24;
+    try {
+      for (let i2 = 0; i2 < maxPollFrames; i2++) {
+        await runtime.waitFrames(1);
+        const st = parseJsonObject(await runtime.call(MOUSE_ACTION_STATUS_PATH, [actionId]));
+        if (st.status === "completed") {
+          settled = true;
+          return { ok: true, targetRef: el.ref, clickPoint: el.clickPoint };
+        }
+        if (st.status === "failed" || st.ok === false) {
+          settled = true;
+          return { ok: false, reason: String(st.error ?? "target_changed_or_occluded"), targetRef: el.ref, clickPoint: el.clickPoint };
+        }
+      }
+      return { ok: false, reason: timeoutReason, targetRef: el.ref, clickPoint: el.clickPoint };
+    } finally {
+      if (!settled) {
+        try {
+          await runtime.call(MOUSE_ACTION_CANCEL_PATH, [actionId]);
+        } catch {
+        }
+      }
+    }
+  }
+  async function clickUiElement(runtime, snapshot, target, options = {}) {
+    if (!snapshot.ok) return { ok: false, reason: snapshot.error ?? "snapshot_invalid" };
+    const el = resolveTarget(snapshot, target);
+    if (!el) return { ok: false, reason: "not_found" };
+    if (!el.inViewport) return { ok: false, reason: "out_of_viewport", targetRef: el.ref };
+    if (el.occluded) {
+      return {
+        ok: false,
+        reason: el.occludedBy ? `occluded:${el.occludedBy}` : "occluded",
+        targetRef: el.ref
+      };
+    }
+    if (!el.interactable) return { ok: false, reason: "not_interactable", targetRef: el.ref };
+    if (!el.clickable) return { ok: false, reason: "not_clickable", targetRef: el.ref };
+    const button = options.button ?? 0;
+    if (el.backend === "ugui" || el.backend === "uitoolkit") {
+      try {
+        const bridgeRes = parseJsonObject(await runtime.call(UI_DISPATCH_CLICK_PATH, [el.clickPoint.x, el.clickPoint.y, button, el.ref]));
+        if (bridgeRes.mode === "ugui_standalone" || bridgeRes.mode === "ugui_direct" || bridgeRes.mode === "uitk_direct") {
+          if (bridgeRes.ok !== true) {
+            return { ok: false, reason: String(bridgeRes.error ?? "ui_direct_click_failed"), targetRef: el.ref };
+          }
+          if (bridgeRes.clicked === false) {
+            return { ok: false, reason: "click_canceled_by_handler", targetRef: el.ref, clickPoint: el.clickPoint };
+          }
+          return { ok: true, targetRef: el.ref, clickPoint: el.clickPoint };
+        }
+      } catch {
+      }
+    }
+    const liveCheck = await verifyTargetBeforeInput(runtime, el);
+    if (!liveCheck.ok) {
+      return { ok: false, reason: liveCheck.reason, targetRef: el.ref };
+    }
+    const raw = await runtime.call(MOUSE_CLICK_AT_PATH, [el.clickPoint.x, el.clickPoint.y, button, el.ref]);
+    const res = parseJsonObject(raw);
+    if (res.ok !== true) {
+      return { ok: false, reason: String(res.error ?? "mouse_click_failed"), targetRef: el.ref };
+    }
+    if (res.pending === true && typeof res.actionId === "number") {
+      return await awaitGuardedMouseAction(runtime, res.actionId, el, "mouse_click_timeout");
+    }
+    return { ok: true, targetRef: el.ref, clickPoint: el.clickPoint };
+  }
+  async function scrollUiContainer(runtime, snapshot, container, deltaY, options = {}) {
+    if (!snapshot.ok) return { ok: false, reason: snapshot.error ?? "snapshot_invalid" };
+    const deltaX = options.deltaX ?? 0;
+    if (!Number.isFinite(deltaY) || !Number.isFinite(deltaX) || deltaY === 0 && deltaX === 0) {
+      return { ok: false, reason: "invalid_scroll_delta" };
+    }
+    const el = resolveTarget(snapshot, container);
+    if (!el) return { ok: false, reason: "not_found" };
+    if (el.role !== "scrollview") return { ok: false, reason: "not_scrollview", targetRef: el.ref };
+    if (!el.inViewport) return { ok: false, reason: "out_of_viewport", targetRef: el.ref };
+    if (el.occluded) {
+      return {
+        ok: false,
+        reason: el.occludedBy ? `occluded:${el.occludedBy}` : "occluded",
+        targetRef: el.ref
+      };
+    }
+    if (!el.interactable) return { ok: false, reason: "not_interactable", targetRef: el.ref };
+    if (el.backend === "ugui" || el.backend === "uitoolkit") {
+      try {
+        const bridgeRes = parseJsonObject(await runtime.call(UI_DISPATCH_SCROLL_PATH, [el.clickPoint.x, el.clickPoint.y, deltaX, deltaY, el.ref]));
+        if (bridgeRes.mode === "ugui_standalone" || bridgeRes.mode === "ugui_direct" || bridgeRes.mode === "uitk_direct") {
+          if (bridgeRes.ok !== true) {
+            return { ok: false, reason: String(bridgeRes.error ?? "ui_direct_scroll_failed"), targetRef: el.ref };
+          }
+          return { ok: true, targetRef: el.ref, clickPoint: el.clickPoint };
+        }
+      } catch {
+      }
+    }
+    const liveCheck = await verifyTargetBeforeInput(runtime, el, true);
+    if (!liveCheck.ok) {
+      return { ok: false, reason: liveCheck.reason, targetRef: el.ref };
+    }
+    const scrollRes = parseJsonObject(await runtime.call(MOUSE_SCROLL_AT_PATH, [el.clickPoint.x, el.clickPoint.y, deltaX, deltaY, el.ref]));
+    if (scrollRes.ok !== true) {
+      return { ok: false, reason: String(scrollRes.error ?? "mouse_scroll_failed"), targetRef: el.ref };
+    }
+    if (scrollRes.pending === true && typeof scrollRes.actionId === "number") {
+      return await awaitGuardedMouseAction(runtime, scrollRes.actionId, el, "mouse_scroll_timeout");
+    }
+    return { ok: true, targetRef: el.ref, clickPoint: el.clickPoint };
+  }
+  function sanitizeOptionSlug(value) {
+    const slug = value.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+    return slug.slice(0, 32) || "item";
+  }
+  function uiElementsToOptions(snapshot, runtime, config = {}) {
+    if (!snapshot.ok) return [];
+    const maxOptions = Math.max(1, Math.min(32, config.maxOptions ?? 12));
+    const includeScroll = config.includeScroll ?? true;
+    const scrollStep = Math.abs(config.scrollStep ?? 120);
+    const button = config.button ?? 0;
+    const offViewportByScroll = /* @__PURE__ */ new Map();
+    for (const el of snapshot.elements) {
+      if (!el.inViewport && el.scrollContainerRef) {
+        const list2 = offViewportByScroll.get(el.scrollContainerRef) ?? [];
+        const label = el.text || el.name;
+        if (label && list2.length < 6) list2.push(label);
+        offViewportByScroll.set(el.scrollContainerRef, list2);
+      }
+    }
+    const options = [];
+    const usedNames = /* @__PURE__ */ new Set();
+    const uniqueName = (base) => {
+      let candidate = base;
+      let idx = 2;
+      while (usedNames.has(candidate)) {
+        candidate = `${base}_${idx++}`;
+      }
+      usedNames.add(candidate);
+      return candidate;
+    };
+    for (const el of snapshot.elements) {
+      if (options.length >= maxOptions) break;
+      if (config.filter && !config.filter(el)) continue;
+      if (el.role === "scrollview" && includeScroll && el.inViewport && !el.occluded && el.interactable) {
+        const hidden = offViewportByScroll.get(el.ref) ?? [];
+        const slug2 = sanitizeOptionSlug(el.name || el.ref);
+        const baseFacts = {
+          ui_action: "scroll",
+          ui_ref: el.ref,
+          backend: el.backend,
+          has_off_viewport_children: hidden.length > 0,
+          off_viewport_children: hidden
+        };
+        if (options.length < maxOptions) {
+          options.push({
+            name: uniqueName(`ui_scroll_down_${slug2}`),
+            description: `Scroll down ${el.name || "list"}${hidden.length ? ` (off-viewport: ${hidden.join(", ")})` : ""}`,
+            facts: { ...baseFacts, direction: "down" },
+            run: async () => (await scrollUiContainer(runtime, snapshot, el, -scrollStep)).ok
+          });
+        }
+        if (options.length < maxOptions) {
+          options.push({
+            name: uniqueName(`ui_scroll_up_${slug2}`),
+            description: `Scroll up ${el.name || "list"}`,
+            facts: { ...baseFacts, direction: "up" },
+            run: async () => (await scrollUiContainer(runtime, snapshot, el, scrollStep)).ok
+          });
+        }
+        continue;
+      }
+      if (!el.clickable) continue;
+      const label = el.text || el.name || el.role;
+      const slug = sanitizeOptionSlug(label);
+      const facts = {
+        ui_action: "click",
+        ui_ref: el.ref,
+        role: el.role,
+        backend: el.backend,
+        name: el.name,
+        text: el.text,
+        ...el.value !== void 0 ? { value: el.value } : {},
+        ...el.scrollContainerRef ? { scrollContainerRef: el.scrollContainerRef } : {}
+      };
+      options.push({
+        name: uniqueName(`ui_click_${slug}`),
+        description: `Click ${el.role} "${label}" (${el.backend})`,
+        facts,
+        run: async () => (await clickUiElement(runtime, snapshot, el, { button })).ok
+      });
+    }
+    return options;
+  }
+
   // src/game-use/run/game-use-bridge.ts
   function nativeHttpBridge() {
     return CS.Pie.PieHttpBridge;
@@ -53405,6 +55595,9 @@ ${optionLines.join("\n")}`);
         }
         const headersJson = Object.keys(extra).length ? JSON.stringify(extra) : "";
         const timeoutMs = Math.max(1, Math.floor(options.timeoutMs ?? 8e3));
+        if (options.cancelToken?.cancelled) {
+          throw new Error("game-use HTTP request cancelled before dispatch");
+        }
         const native = nativeHttpBridge();
         const awaitExternal = (promise) => services.awaitExternal ? services.awaitExternal(promise) : promise;
         let raw;
@@ -53416,9 +55609,15 @@ ${optionLines.join("\n")}`);
             cancelled = true;
             native.CancelBufferedRequest(requestId);
           };
-          const unregister = services.onTermination?.(cancelOwned) ?? (() => {
+          const unregisterTerm = services.onTermination?.(cancelOwned) ?? (() => {
+          });
+          const unregisterToken = options.cancelToken?.onCancel(cancelOwned) ?? (() => {
           });
           try {
+            if (options.cancelToken?.cancelled) {
+              cancelOwned();
+              throw new Error("game-use HTTP request cancelled");
+            }
             raw = await awaitExternal(puer.$promise(native.FetchTextRequestAsync(
               requestId,
               options.method ?? "POST",
@@ -53430,7 +55629,8 @@ ${optionLines.join("\n")}`);
               timeoutMs
             )));
           } finally {
-            unregister();
+            unregisterToken();
+            unregisterTerm();
             cancelOwned();
           }
         } else {
@@ -53496,18 +55696,44 @@ ${optionLines.join("\n")}`);
       throw new Error(`input lease failed: ${JSON.stringify(value)}`);
   }
   function createGameUseScriptApi(runtime, services = {}) {
+    const inputApi = createGameUseInputDevicesApi(runtime);
+    const behaviorApi = createGameUseBehaviorApi(runtime);
     return {
       createWorldMemory: (options) => new WorldMemory(options),
       projectWorkingMemory: (memory, options) => projectWorkingMemory(memory, options),
       shouldEscalateVisual: (memory, options) => shouldEscalateVisual(memory, options),
       captureSmallFrame: (options) => captureSmallFrame(runtime, options, services.cancelled, services.cancelVisualCapture),
+      captureTemporalPair: (options) => captureTemporalPair(runtime, options, services.cancelled, services.cancelVisualCapture),
       evaluatePolicyOnTrace: (records, policy, options) => {
         const evaluation = evaluatePolicyOnTrace(records, policy, options);
         return { evaluation, report: formatTracePolicyEvalReport(evaluation) };
       },
+      ui: {
+        snapshot: (options) => snapshotUi(runtime, options),
+        find: (snapshot, query) => findUiElements(snapshot, query),
+        click: (snapshot, target, options) => clickUiElement(runtime, snapshot, target, options),
+        scroll: (snapshot, container, deltaY, options) => scrollUiContainer(runtime, snapshot, container, deltaY, options),
+        toOptions: (snapshot, config) => uiElementsToOptions(snapshot, runtime, config)
+      },
+      input: inputApi,
+      behavior: behaviorApi,
+      sediment: {
+        createLibrary: (initialSkills) => createSkillLibrary(initialSkills),
+        mineFromTrace: (records, options) => mineSkillFromTraces(records, options),
+        compileSkill: (skill) => compileSkillToPolicy(skill),
+        compileLibrary: (library) => compileSkillLibraryToPolicy(library),
+        promoteWithGate: (library, candidate, params) => promoteSkillWithGate(library, candidate, params),
+        rollback: (library, targetVersion) => rollbackSkillLibrary(library, targetVersion),
+        serializeLibrary: (library) => serializeSkillLibrary(library),
+        parseLibrary: (json) => parseSkillLibrary(json)
+      },
+      createTieredDecider: (options) => createTieredDecider(options),
+      runDualRate: (options) => runDualRateEpisode(options),
       async playWithHarness(config) {
         if (config.jev && config.policy) throw new Error("pass either jev or policy, not both");
         if (config.jev && config.decisionApi) throw new Error("pass either jev or decisionApi, not both");
+        if (config.jev && config.localDecisionApi) throw new Error("pass either jev or localDecisionApi, not both");
+        if (config.jev && config.visualDecisionApi) throw new Error("pass either jev or visualDecisionApi, not both");
         const surface = createUnitySurface(runtime, { readPath: config.readPath, actPath: config.actPath ?? "unused" });
         const clock = createUnityClock(runtime);
         let watch = null;
@@ -53550,17 +55776,19 @@ ${optionLines.join("\n")}`);
           }
         }) ?? (() => {
         });
+        const secretKeys = [
+          config.jev?.key,
+          typeof config.decisionApi === "object" && config.decisionApi ? config.decisionApi.apiKey : void 0,
+          typeof config.localDecisionApi === "object" && config.localDecisionApi ? config.localDecisionApi.apiKey : void 0,
+          typeof config.visualDecisionApi === "object" && config.visualDecisionApi ? config.visualDecisionApi.apiKey : void 0
+        ];
         const checkpoint = (error) => services.checkpoint?.({
           episode: null,
           decisions,
           actions,
           incomplete: true,
           ...error ? {
-            error: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error), [
-              config.jev?.key,
-              typeof config.decisionApi === "object" && config.decisionApi ? config.decisionApi.apiKey : void 0,
-              typeof config.visualDecisionApi === "object" && config.visualDecisionApi ? config.visualDecisionApi.apiKey : void 0
-            ])
+            error: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error), secretKeys)
           } : {}
         });
         try {
@@ -53574,7 +55802,7 @@ ${optionLines.join("\n")}`);
             acquisitionSettled = true;
           }
           if (terminated || services.cancelled?.()) throw new Error("game-use cancelled during input acquisition");
-          watch = config.detectors === false ? null : await GameWatch.start(runtime);
+          watch = config.detectors === false ? null : await GameWatch.start(runtime, config.detectorThresholds);
           if (terminated || services.cancelled?.()) throw new Error("game-use cancelled before setup");
           const requestedHarness = typeof config.harness === "function" ? await config.harness(services.createHarnessContext?.() ?? (() => {
             throw new Error("harness factory requires scoped task context");
@@ -53618,24 +55846,67 @@ ${optionLines.join("\n")}`);
             };
           }
           const http = gameUseHttpClient(services);
-          const hasRemote = Boolean(config.jev || config.decisionApi);
+          const hasRemote = Boolean(config.jev || config.decisionApi || config.localDecisionApi || config.visualDecisionApi);
           const fallbackDecider = hasRemote && config.fallbackPolicy !== false ? createScriptedDecider(config.fallbackPolicy ?? firstListedPolicy, config.fallbackPolicy ? "scripted-fallback" : "first-listed-fallback") : void 0;
           let decider;
+          let episodeLabel = "inline";
           if (config.jev) {
             decider = createJevDecider({ apiKey: config.jev.key, baseUrl: config.jev.baseUrl, http, timeoutMs: 8e3 });
-          } else if (config.decisionApi) {
-            const resolvedRemote = resolveGameUseDecisionConfig(config.decisionApi, "decision");
-            const remote = createDecisionApiDecider({ ...resolvedRemote, timeoutMs: resolvedRemote.timeoutMs ?? 8e3, http });
+            episodeLabel = "jev";
+          } else if (config.decisionApi || config.localDecisionApi || config.visualDecisionApi) {
+            const resolvedRemote = config.decisionApi ? resolveGameUseDecisionConfig(config.decisionApi, "decision") : void 0;
+            if (resolvedRemote?.apiKey) secretKeys.push(resolvedRemote.apiKey);
+            const rawRemote = resolvedRemote ? createDecisionApiDecider({ ...resolvedRemote, timeoutMs: resolvedRemote.timeoutMs ?? 8e3, http }) : void 0;
+            const resolvedLocal = config.localDecisionApi ? resolveGameUseDecisionConfig(config.localDecisionApi, "localDecision") : void 0;
+            if (resolvedLocal?.apiKey) secretKeys.push(resolvedLocal.apiKey);
+            const rawLocal = resolvedLocal ? createDecisionApiDecider({ ...resolvedLocal, timeoutMs: resolvedLocal.timeoutMs ?? 2e3, http }) : void 0;
             const resolvedVisual = config.visualDecisionApi ? resolveGameUseDecisionConfig(config.visualDecisionApi, "visualDecision") : void 0;
-            const visualRemote = resolvedVisual ? createDecisionApiDecider({ ...resolvedVisual, supportsVisual: resolvedVisual.supportsVisual ?? true, timeoutMs: resolvedVisual.timeoutMs ?? 8e3, http }) : void 0;
-            const needsHybridWrapper = Boolean(config.policy || visualRemote || config.maxRemoteDecisions !== void 0);
+            if (resolvedVisual?.apiKey) secretKeys.push(resolvedVisual.apiKey);
+            const rawVisualRemote = resolvedVisual ? createDecisionApiDecider({ ...resolvedVisual, supportsVisual: resolvedVisual.supportsVisual ?? true, timeoutMs: resolvedVisual.timeoutMs ?? 8e3, http }) : void 0;
+            const maxRemoteBudget = typeof config.maxRemoteDecisions === "number" && Number.isFinite(config.maxRemoteDecisions) ? Math.max(0, Math.floor(config.maxRemoteDecisions)) : void 0;
+            let remoteReserved = 0;
+            const wrapRemoteBudget = (inner) => {
+              if (!inner || maxRemoteBudget === void 0) return inner;
+              return {
+                kind: inner.kind,
+                supportsVisual: inner.supportsVisual,
+                warmUp: inner.warmUp?.bind(inner),
+                async decide(req) {
+                  if (remoteReserved >= maxRemoteBudget) {
+                    if (fallbackDecider) {
+                      const fb = await fallbackDecider.decide(req);
+                      return { ...fb, source: "fallback", reason: fb.reason ?? `remote decision budget exhausted (${maxRemoteBudget})` };
+                    }
+                    throw new DecideError(`remote decision budget exhausted (${maxRemoteBudget})`, false);
+                  }
+                  remoteReserved += 1;
+                  const res = await inner.decide(req);
+                  if (res.cached || res.source === "local" || res.source === "scripted" || res.source === "fallback") {
+                    remoteReserved = Math.max(0, remoteReserved - 1);
+                  }
+                  return res;
+                }
+              };
+            };
+            const localIsLoopback = Boolean(resolvedLocal?.baseUrl && isLoopbackHttpUrl(resolvedLocal.baseUrl));
+            const local = rawLocal && !localIsLoopback ? wrapRemoteBudget(rawLocal) : rawLocal;
+            const remote = wrapRemoteBudget(rawRemote);
+            const visualRemote = wrapRemoteBudget(rawVisualRemote);
+            const cloudFallback = remote ?? visualRemote;
+            const primaryDelegate = local && cloudFallback ? createTieredDecider({
+              local,
+              cloud: cloudFallback,
+              visualCloud: remote ? visualRemote : void 0,
+              latencyBudgetMs: config.localLatencyBudgetMs
+            }) : local ?? cloudFallback;
+            const needsHybridWrapper = Boolean(config.policy || !local && visualRemote && remote);
             decider = needsHybridWrapper ? createHybridDecider({
               scripted: config.policy ?? (() => null),
-              delegate: remote,
-              visualDelegate: visualRemote,
-              maxRemoteDecisions: config.maxRemoteDecisions,
+              delegate: primaryDelegate,
+              visualDelegate: local ? void 0 : visualRemote,
               budgetFallback: fallbackDecider
-            }) : remote;
+            }) : primaryDelegate;
+            episodeLabel = local && cloudFallback ? config.policy ? "tiered-hybrid" : "tiered" : local ? config.policy ? "local-hybrid" : "local" : config.policy ? "hybrid" : "decision-api";
           } else {
             const purePolicy = config.policy ? (request) => {
               const parsed = unwrapPolicyAnswer(config.policy(request));
@@ -53646,8 +55917,8 @@ ${optionLines.join("\n")}`);
               return { choice: parsed.choice, ...typeof parsed.input === "string" ? { input: parsed.input } : {} };
             } : firstListedPolicy;
             decider = createScriptedDecider(purePolicy, config.policy ? "scripted" : "first-listed");
+            episodeLabel = "inline";
           }
-          const episodeLabel = config.jev ? "jev" : config.decisionApi && config.policy ? "hybrid" : config.decisionApi ? "decision-api" : "inline";
           const artifactStore = config.saveVisualFrames === false ? null : new VisualArtifactStore({
             runId: owner,
             dir: config.visualArtifactDir,
@@ -53931,7 +56202,165 @@ ${optionLines.join("\n")}`);
               assertContextActive(scope);
               return helpers.captureSmallFrame(options);
             },
-            evaluatePolicyOnTrace: (records, policy, options) => helpers.evaluatePolicyOnTrace(records, policy, options)
+            captureTemporalPair: (options) => {
+              assertContextActive(scope);
+              return helpers.captureTemporalPair(options);
+            },
+            evaluatePolicyOnTrace: (records, policy, options) => helpers.evaluatePolicyOnTrace(records, policy, options),
+            ui: {
+              snapshot: (options) => {
+                assertContextActive(scope);
+                return helpers.ui.snapshot(options);
+              },
+              find: (snapshot, query) => helpers.ui.find(snapshot, query),
+              click: (snapshot, target, options) => {
+                assertContextActive(scope);
+                return helpers.ui.click(snapshot, target, options);
+              },
+              scroll: (snapshot, container, deltaY, options) => {
+                assertContextActive(scope);
+                return helpers.ui.scroll(snapshot, container, deltaY, options);
+              },
+              toOptions: (snapshot, config) => helpers.ui.toOptions(snapshot, config)
+            },
+            input: {
+              gamepad: {
+                stick: (stick, x, y) => {
+                  assertContextActive(scope);
+                  return helpers.input.gamepad.stick(stick, x, y);
+                },
+                trigger: (trigger, value) => {
+                  assertContextActive(scope);
+                  return helpers.input.gamepad.trigger(trigger, value);
+                },
+                press: (button) => {
+                  assertContextActive(scope);
+                  return helpers.input.gamepad.press(button);
+                },
+                hold: (button) => {
+                  assertContextActive(scope);
+                  return helpers.input.gamepad.hold(button);
+                },
+                release: (button) => {
+                  assertContextActive(scope);
+                  return helpers.input.gamepad.release(button);
+                },
+                reset: () => {
+                  assertContextActive(scope);
+                  return helpers.input.gamepad.reset();
+                }
+              },
+              touch: {
+                down: (id, x, y) => {
+                  assertContextActive(scope);
+                  return helpers.input.touch.down(id, x, y);
+                },
+                move: (id, x, y) => {
+                  assertContextActive(scope);
+                  return helpers.input.touch.move(id, x, y);
+                },
+                up: (id) => {
+                  assertContextActive(scope);
+                  return helpers.input.touch.up(id);
+                },
+                tap: (id, x, y) => {
+                  assertContextActive(scope);
+                  return helpers.input.touch.tap(id, x, y);
+                },
+                swipe: (id, x1, y1, x2, y2, steps) => {
+                  assertContextActive(scope);
+                  return helpers.input.touch.swipe(id, x1, y1, x2, y2, steps);
+                },
+                pinch: (cx, cy, sr, er, opts) => {
+                  assertContextActive(scope);
+                  return helpers.input.touch.pinch(cx, cy, sr, er, opts);
+                },
+                cancelAll: () => {
+                  assertContextActive(scope);
+                  return helpers.input.touch.cancelAll();
+                }
+              }
+            },
+            behavior: {
+              ensureActionsRegistered: () => {
+                assertContextActive(scope);
+                return helpers.behavior.ensureActionsRegistered();
+              },
+              createTree: (spec) => {
+                assertContextActive(scope);
+                return helpers.behavior.createTree(spec);
+              },
+              startTree: (treeId, expectedOwnerToken) => {
+                assertContextActive(scope);
+                return helpers.behavior.startTree(treeId, expectedOwnerToken);
+              },
+              stopTree: (treeId, expectedOwnerToken) => {
+                assertContextActive(scope);
+                return helpers.behavior.stopTree(treeId, expectedOwnerToken);
+              },
+              destroyTree: (treeId, expectedOwnerToken) => {
+                assertContextActive(scope);
+                return helpers.behavior.destroyTree(treeId, expectedOwnerToken);
+              },
+              setBlackboard: (treeId, values, expectedOwnerToken) => {
+                assertContextActive(scope);
+                return helpers.behavior.setBlackboard(treeId, values, expectedOwnerToken);
+              },
+              getBlackboard: (treeId) => {
+                assertContextActive(scope);
+                return helpers.behavior.getBlackboard(treeId);
+              },
+              status: (treeId) => {
+                assertContextActive(scope);
+                return helpers.behavior.status(treeId);
+              }
+            },
+            sediment: helpers.sediment,
+            createTieredDecider: (options) => helpers.createTieredDecider(options),
+            runDualRate: (options) => {
+              assertContextActive(scope);
+              const treeSpecId = options.behaviorTree?.spec?.treeId;
+              const effectiveOwnerToken = options.behaviorTree && treeSpecId ? mintManagedTreeIncarnationToken(options.behaviorTree.spec.ownerToken) : "";
+              const runNativeTreeTeardown = () => {
+                if (!treeSpecId || !effectiveOwnerToken) return;
+                const rt = getRuntimeApi();
+                const fencedPayload = JSON.stringify({ treeId: treeSpecId, expectedOwnerToken: effectiveOwnerToken });
+                try {
+                  rt.call("CS.Pie.PieBehaviorTreeRuntime.StopJson", [fencedPayload]);
+                } catch {
+                }
+                try {
+                  rt.call("CS.Pie.PieBehaviorTreeRuntime.DestroyJson", [fencedPayload]);
+                } catch {
+                }
+              };
+              const hostTeardown = options.behaviorTree && treeSpecId ? async (treeId, ownerToken) => {
+                if (treeId !== treeSpecId || ownerToken !== effectiveOwnerToken) return;
+                runNativeTreeTeardown();
+              } : void 0;
+              if (hostTeardown) {
+                task.terminationListeners.add(runNativeTreeTeardown);
+                scope?.onRevoke.add(runNativeTreeTeardown);
+              }
+              const unregisterTeardown = () => {
+                if (!hostTeardown) return;
+                task.terminationListeners.delete(runNativeTreeTeardown);
+                scope?.onRevoke.delete(runNativeTreeTeardown);
+              };
+              return Promise.resolve(helpers.runDualRate({
+                ...options,
+                cancelled: () => task.status !== "running" || Boolean(scope?.revoked) || Boolean(options.cancelled?.()),
+                ...options.behaviorTree ? {
+                  behaviorTree: {
+                    ...options.behaviorTree,
+                    ...effectiveOwnerToken ? { incarnationToken: effectiveOwnerToken } : {},
+                    ...hostTeardown ? { teardown: hostTeardown } : {}
+                  }
+                } : {}
+              })).finally(() => {
+                unregisterTeardown();
+              });
+            }
           };
         })(),
         runtime: {
@@ -53975,10 +56404,18 @@ ${optionLines.join("\n")}`);
         awaitExternal: (promise) => awaitExternal(promise, episodeScope),
         onInputAcquired: (owner) => {
           if (episodeScope) throw new Error("episode input scope already acquired");
-          const scope = { owner, revoked: false, gates: /* @__PURE__ */ new Set() };
+          const scope = { owner, revoked: false, gates: /* @__PURE__ */ new Set(), onRevoke: /* @__PURE__ */ new Set() };
           episodeScope = scope;
           return () => {
             scope.revoked = true;
+            const revokeListeners = [...scope.onRevoke];
+            scope.onRevoke.clear();
+            for (const listener of revokeListeners) {
+              try {
+                listener();
+              } catch {
+              }
+            }
             const gates = [...scope.gates];
             task.gates = task.gates.filter((gate) => !scope.gates.has(gate));
             for (const gate of gates) gate.reject(new Error("game-use input ownership lost (scope ended)"));
@@ -54595,9 +57032,32 @@ ${optionLines.join("\n")}`);
             model: Type.Optional(Type.String()),
             timeoutMs: Type.Optional(Type.Number()),
             cacheTtlMs: Type.Optional(Type.Number()),
-            supportsVisual: Type.Optional(Type.Boolean())
+            supportsVisual: Type.Optional(Type.Boolean()),
+            jsonMode: Type.Optional(Type.Boolean())
           })
         ], { description: 'Generic low-cost Decision API endpoint. Prefer "default" (reads ~/.pie/models.json gameUse.decision) or { provider, modelId } so no plaintext key enters tool arguments. May be paired with policySource for hybrid on-demand escalation.' })),
+        localDecisionApi: Type.Optional(Type.Union([
+          Type.Literal("default"),
+          Type.Literal(true),
+          Type.Object({
+            useDefault: Type.Optional(Type.Boolean()),
+            protocol: Type.Optional(Type.Union([Type.Literal("openai-compat"), Type.Literal("openai-responses")])),
+            localRuntime: Type.Optional(Type.Union([Type.Literal("ollama"), Type.Literal("lmstudio"), Type.Literal("llama-cpp"), Type.Literal("vllm")])),
+            provider: Type.Optional(Type.String()),
+            modelId: Type.Optional(Type.String()),
+            apiKey: Type.Optional(Type.String()),
+            apiKeyEnv: Type.Optional(Type.String()),
+            baseUrl: Type.Optional(Type.String()),
+            model: Type.Optional(Type.String()),
+            timeoutMs: Type.Optional(Type.Number()),
+            cacheTtlMs: Type.Optional(Type.Number()),
+            supportsVisual: Type.Optional(Type.Boolean()),
+            jsonMode: Type.Optional(Type.Boolean())
+          })
+        ], { description: 'Optional local/on-device loopback small-model endpoint (e.g. { localRuntime: "ollama", model: "qwen2.5:3b" } or "default"). Runs local-first and escalates to decisionApi/visualDecisionApi on SLA timeout, error, or visual ticks.' })),
+        localLatencyBudgetMs: Type.Optional(Type.Number({ description: "Hard latency budget in ms for localDecisionApi before aborting and escalating to cloud (default 500)." })),
+        skipDecideWhileUninterruptible: Type.Optional(Type.Boolean({ description: "Skip LLM calls while an uninterruptible action is running." })),
+        seed: Type.Optional(Type.Number({ description: "Optional deterministic scenario seed forwarded to harness ctx.args.seed." })),
         visualDecisionApi: Type.Optional(Type.Union([
           Type.Literal("default"),
           Type.Literal(true),
@@ -60712,7 +63172,7 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
   function isRecord18(value) {
     return Boolean(value) && typeof value === "object" && !Array.isArray(value);
   }
-  function parseJsonObject(raw) {
+  function parseJsonObject2(raw) {
     if (typeof raw === "string") {
       const trimmed = raw.trim();
       if (!trimmed) return {};
@@ -60799,7 +63259,7 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
     };
   }
   function normalizeOptionsMap(raw) {
-    const obj = parseJsonObject(raw);
+    const obj = parseJsonObject2(raw);
     const out = {};
     for (const [key, val] of Object.entries(obj)) {
       const name = key.trim();
@@ -60822,7 +63282,7 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
     return out;
   }
   function normalizeQuestionsMap(raw) {
-    const obj = parseJsonObject(raw);
+    const obj = parseJsonObject2(raw);
     const entries = Object.entries(obj);
     if (!entries.length) return void 0;
     const out = {};
@@ -60904,7 +63364,7 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
     }
     invoke(method, argsJson) {
       try {
-        const args = parseJsonObject(argsJson);
+        const args = parseJsonObject2(argsJson);
         switch (method) {
           case "create":
             return JSON.stringify(this.create(args));
@@ -60997,7 +63457,7 @@ return module.exports?.default ?? module.exports ?? exports.default ?? exports;`
       if (!questions && !Object.keys(options).length) {
         return { ok: false, error: "decide requires non-empty options or questions." };
       }
-      const situation = parseJsonObject(args.situation);
+      const situation = parseJsonObject2(args.situation);
       const nowDoing = isRecord18(args.nowDoing) ? {
         option: String(args.nowDoing.option ?? ""),
         since: Number(args.nowDoing.since ?? 0),

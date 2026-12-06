@@ -52,6 +52,7 @@ namespace Pie
         public PieBehaviorTreeBlackboardEntry[] blackboard = new PieBehaviorTreeBlackboardEntry[0];
         public bool start;
         public bool replaceExisting = true;
+        public string ownerToken = "";
     }
 
     [Serializable]
@@ -59,6 +60,7 @@ namespace Pie
     {
         public string treeId = "";
         public string id = "";
+        public string expectedOwnerToken = "";
     }
 
     [Serializable]
@@ -66,6 +68,7 @@ namespace Pie
     {
         public string treeId = "";
         public string id = "";
+        public string expectedOwnerToken = "";
         public PieBehaviorTreeBlackboardEntry[] entries = new PieBehaviorTreeBlackboardEntry[0];
     }
 
@@ -279,7 +282,19 @@ namespace Pie
         private const int MaxEvents = 32;
         private static readonly Dictionary<string, BehaviorTreeInstance> Trees =
             new Dictionary<string, BehaviorTreeInstance>(StringComparer.OrdinalIgnoreCase);
+        private static long _nextTreeRevision;
         private static int actionExecutionDepth;
+
+        internal static bool TryGetTreeIdentity(string treeId, out long revision, out string ownerToken)
+        {
+            revision = 0;
+            ownerToken = "";
+            if (string.IsNullOrWhiteSpace(treeId)) return false;
+            if (!Trees.TryGetValue(treeId.Trim(), out var instance)) return false;
+            revision = instance.InstanceRevision;
+            ownerToken = instance.OwnerToken ?? "";
+            return true;
+        }
 
         public static int GetActiveTreeCount()
         {
@@ -308,7 +323,8 @@ namespace Pie
                     throw new InvalidOperationException("Behavior tree already exists: " + treeId);
             }
 
-            var instance = new BehaviorTreeInstance(treeId, string.IsNullOrWhiteSpace(payload.name) ? treeId : payload.name.Trim());
+            long revision = System.Threading.Interlocked.Increment(ref _nextTreeRevision);
+            var instance = new BehaviorTreeInstance(treeId, string.IsNullOrWhiteSpace(payload.name) ? treeId : payload.name.Trim(), revision, payload.ownerToken ?? "");
             instance.Root = new NPRoot(instance.Blackboard, instance.Clock, CompileNode(instance, payload.root));
             SetBlackboardEntries(instance, payload.blackboard);
             // Validate the replacement before removing the current strategy and its receivers.
@@ -324,21 +340,41 @@ namespace Pie
         public static string StartJson(string argsJson)
         {
             EnsureCanMutateRuntime();
-            Start(GetTreeId(argsJson));
+            var payload = ParseIdPayload(argsJson);
+            var treeId = FirstNonEmpty(payload.treeId, payload.id);
+            if (!string.IsNullOrEmpty(payload.expectedOwnerToken)
+                && (!Trees.TryGetValue(treeId, out var inst) || !string.Equals(inst.OwnerToken, payload.expectedOwnerToken, StringComparison.Ordinal)))
+            {
+                return "{\"ok\":false,\"skipped\":\"owner_token_mismatch\",\"treeId\":\"" + Escape(treeId) + "\"}";
+            }
+            Start(treeId);
             return StatusJson(argsJson);
         }
 
         public static string StopJson(string argsJson)
         {
             EnsureCanMutateRuntime();
-            Stop(GetTreeId(argsJson));
+            var payload = ParseIdPayload(argsJson);
+            var treeId = FirstNonEmpty(payload.treeId, payload.id);
+            if (!string.IsNullOrEmpty(payload.expectedOwnerToken))
+            {
+                if (!Trees.TryGetValue(treeId, out var inst) || !string.Equals(inst.OwnerToken, payload.expectedOwnerToken, StringComparison.Ordinal))
+                    return "{\"stopped\":false,\"skipped\":\"owner_token_mismatch\",\"treeId\":\"" + Escape(treeId) + "\"}";
+            }
+            Stop(treeId);
             return StatusJson(argsJson);
         }
 
         public static string DestroyJson(string argsJson)
         {
             EnsureCanMutateRuntime();
-            var treeId = GetTreeId(argsJson);
+            var payload = ParseIdPayload(argsJson);
+            var treeId = FirstNonEmpty(payload.treeId, payload.id);
+            if (!string.IsNullOrEmpty(payload.expectedOwnerToken))
+            {
+                if (!Trees.TryGetValue(treeId, out var inst) || !string.Equals(inst.OwnerToken, payload.expectedOwnerToken, StringComparison.Ordinal))
+                    return "{\"destroyed\":false,\"skipped\":\"owner_token_mismatch\",\"treeId\":\"" + Escape(treeId) + "\"}";
+            }
             Destroy(treeId);
             return "{\"destroyed\":true,\"treeId\":\"" + Escape(treeId) + "\"}";
         }
@@ -375,7 +411,13 @@ namespace Pie
         {
             EnsureCanMutateRuntime();
             var payload = ParseBlackboardPayload(argsJson);
-            var instance = RequireTree(FirstNonEmpty(payload.treeId, payload.id));
+            var treeId = FirstNonEmpty(payload.treeId, payload.id);
+            if (!string.IsNullOrEmpty(payload.expectedOwnerToken)
+                && (!Trees.TryGetValue(treeId, out var ownerCheck) || !string.Equals(ownerCheck.OwnerToken, payload.expectedOwnerToken, StringComparison.Ordinal)))
+            {
+                return "{\"ok\":false,\"skipped\":\"owner_token_mismatch\",\"treeId\":\"" + Escape(treeId) + "\"}";
+            }
+            var instance = RequireTree(treeId);
             SetBlackboardEntries(instance, payload.entries);
             PumpClock(instance, 0.001f, 3, "set_blackboard");
             instance.Log("blackboard updated: " + (payload.entries == null ? 0 : payload.entries.Length) + " entrie(s)");
@@ -430,6 +472,7 @@ namespace Pie
             instance.Blackboard.Disable();
             Trees.Remove(treeId);
             PieBehaviorTreeActionRegistry.UnregisterTree(treeId);
+            Pie.GameUse.PieGameUseBehaviorActions.UnbindTree(treeId);
             instance.Log("destroyed");
         }
 
@@ -460,6 +503,7 @@ namespace Pie
                 blackboard = ParseBlackboardEntries(GetArray(map, "blackboard")),
                 start = GetBool(map, "start", false),
                 replaceExisting = GetBool(map, "replaceExisting", true),
+                ownerToken = GetString(map, "ownerToken"),
             };
         }
 
@@ -470,6 +514,7 @@ namespace Pie
             {
                 treeId = GetString(map, "treeId"),
                 id = GetString(map, "id"),
+                expectedOwnerToken = GetString(map, "expectedOwnerToken"),
             };
         }
 
@@ -480,6 +525,7 @@ namespace Pie
             {
                 treeId = GetString(map, "treeId"),
                 id = GetString(map, "id"),
+                expectedOwnerToken = GetString(map, "expectedOwnerToken"),
                 entries = ParseBlackboardEntries(GetArray(map, "entries")),
             };
         }

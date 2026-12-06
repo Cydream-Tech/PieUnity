@@ -91,6 +91,21 @@
       "name": "Pie.GameUse.PieVisualCapture",
       "assembly": "Pie.Runtime",
       "usedBy": "game-use v2 on-demand low-res async visual capture: BeginSmallFrameCapture/BeginGameViewSmallFrameCapture/PollSmallFrameJson/CancelCapture"
+    },
+    {
+      "name": "Pie.GameUse.PieUiProbe",
+      "assembly": "Pie.Runtime",
+      "usedBy": "game-use Track A read-only uGUI/UI Toolkit semantic tree and real occlusion probe: SnapshotJson/DispatchUiClick/DispatchUiScroll"
+    },
+    {
+      "name": "Pie.GameUse.PieGameUseBehaviorActions",
+      "assembly": "Pie.Runtime",
+      "usedBy": "game-use Track B dormant-by-default NPBehave virtual input action bridge: EnsureRegistered"
+    },
+    {
+      "name": "Pie.PieBehaviorTreeRuntime",
+      "assembly": "Pie.Runtime",
+      "usedBy": "game-use Track B high-frequency NPBehave behavior tree lifecycle & blackboard sync: CreateJson/StartJson/StopJson/DestroyJson/SetBlackboardJson/GetBlackboardJson/StatusJson"
     }
   ],
   "optionalProbes": [

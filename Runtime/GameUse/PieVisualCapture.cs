@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Globalization;
 using System.Threading;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -42,6 +43,7 @@ namespace Pie.GameUse
         public const int MaxQuality = 85;
         public const int DefaultQuality = 60;
         public const long DefaultMinIntervalMs = 1000;
+        public const long MinTemporalGapMs = 100;
 
         private static int _busy;
         private static int _inflightGpu;
@@ -51,6 +53,11 @@ namespace Pie.GameUse
         private static int _pendingPumpGen;
         private static string _lastStatusJson = "{\"status\":\"idle\"}";
         private static Func<long> _clockMs = () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        private static byte[] _prevRgba;
+        private static int _prevWidth;
+        private static int _prevHeight;
+        private static long _prevTimestampMs = long.MinValue;
+        private static int _temporalFollowUpAvailable;
 
         public static bool IsBusy => Volatile.Read(ref _busy) != 0;
         public static bool HasInflightGpuReadback => Volatile.Read(ref _inflightGpu) != 0;
@@ -74,6 +81,11 @@ namespace Pie.GameUse
             Volatile.Write(ref _inflightGpu, 0);
             Volatile.Write(ref _lastCaptureMs, long.MinValue);
             Volatile.Write(ref _lastStatusJson, "{\"status\":\"idle\"}");
+            Volatile.Write(ref _temporalFollowUpAvailable, 0);
+            _prevRgba = null;
+            _prevWidth = 0;
+            _prevHeight = 0;
+            _prevTimestampMs = long.MinValue;
             _clockMs = clockMs ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         }
 
@@ -137,6 +149,11 @@ namespace Pie.GameUse
             var pump = DetachPendingPump();
             if (pump != null) pump.AbortBeforeSubmit();
             Volatile.Write(ref _busy, 0);
+            Volatile.Write(ref _temporalFollowUpAvailable, 0);
+            _prevRgba = null;
+            _prevWidth = 0;
+            _prevHeight = 0;
+            _prevTimestampMs = long.MinValue;
             Volatile.Write(ref _lastStatusJson, "{\"status\":\"cancelled\"}");
             return "{\"ok\":true}";
         }
@@ -180,7 +197,7 @@ namespace Pie.GameUse
 
                 var rtToSubmit = rt;
                 rt = null;
-                SubmitReadback(rtToSubmit, p, reason, gen, flipRows: false);
+                SubmitReadback(rtToSubmit, p, reason, gen, flipRows: false, isTemporalFollowUp: false);
                 return "{\"ok\":true,\"status\":\"pending\",\"mode\":\"camera\",\"width\":" + p.Width + ",\"height\":" + p.Height + "}";
             }
             catch (Exception ex)
@@ -217,7 +234,7 @@ namespace Pie.GameUse
                 var pump = host.AddComponent<EndOfFrameCapturePump>();
                 _pendingPump = pump;
                 _pendingPumpGen = gen;
-                pump.Begin(p, reason, gen);
+                pump.Begin(p, reason, gen, isTemporalFollowUp: false);
                 return "{\"ok\":true,\"status\":\"pending\",\"mode\":\"game-view\",\"width\":" + p.Width + ",\"height\":" + p.Height + "}";
             }
             catch (Exception ex)
@@ -229,7 +246,81 @@ namespace Pie.GameUse
             }
         }
 
-        private static void SubmitReadback(RenderTexture capturedRt, PieVisualCaptureParams p, string reason, int gen, bool flipRows)
+        /// <summary>
+        /// Starts the second half of a bounded temporal dual-frame capture pair.
+        /// Permitted at most once immediately after a primary capture (with a clamped
+        /// gap of [100..1000]ms), computes a spatial motion diff against the primary
+        /// frame, and then restores the full 1000ms cooldown so callers cannot spam
+        /// per-frame captures.
+        /// </summary>
+        [UnityEngine.Scripting.Preserve]
+        public static string BeginTemporalFollowUpCapture(int width, int height, int jpegQuality, string reason, bool includeOverlayUi, int minGapMs)
+        {
+            if (!SystemInfo.supportsAsyncGPUReadback)
+                return "{\"ok\":false,\"error\":\"AsyncGPUReadback unsupported\"}";
+            if (Volatile.Read(ref _temporalFollowUpAvailable) == 0)
+                return "{\"ok\":false,\"error\":\"temporal follow-up requires a completed primary capture\"}";
+            long gap = Math.Min(DefaultMinIntervalMs, Math.Max(MinTemporalGapMs, minGapMs <= 0 ? 150 : minGapMs));
+            if (includeOverlayUi && (!Application.isPlaying || Application.isBatchMode || Screen.width <= 0 || Screen.height <= 0))
+                includeOverlayUi = false;
+            if (!TryAcquireSlot(gap, out int gen, out string reject))
+                return "{\"ok\":false,\"error\":\"" + Escape(reject) + "\"}";
+            Volatile.Write(ref _temporalFollowUpAvailable, 0);
+
+            var p = NormalizeParams(width, height, jpegQuality);
+            if (includeOverlayUi)
+            {
+                GameObject host = null;
+                try
+                {
+                    host = new GameObject("PieVisualCaptureEof") { hideFlags = HideFlags.HideAndDontSave };
+                    UnityEngine.Object.DontDestroyOnLoad(host);
+                    var pump = host.AddComponent<EndOfFrameCapturePump>();
+                    _pendingPump = pump;
+                    _pendingPumpGen = gen;
+                    pump.Begin(p, reason, gen, isTemporalFollowUp: true);
+                    return "{\"ok\":true,\"status\":\"pending\",\"mode\":\"game-view-temporal\",\"width\":" + p.Width + ",\"height\":" + p.Height + "}";
+                }
+                catch (Exception ex)
+                {
+                    ClearPendingPumpIfOwner(gen);
+                    if (host != null) UnityEngine.Object.Destroy(host);
+                    CompleteSlot(gen, "{\"status\":\"failed\",\"error\":\"" + Escape(ex.Message) + "\"}", false);
+                    return "{\"ok\":false,\"error\":\"" + Escape(ex.Message) + "\"}";
+                }
+            }
+
+            var camera = Camera.main;
+            if (camera == null)
+            {
+                CompleteSlot(gen, "{\"status\":\"failed\",\"error\":\"Camera.main not available\"}", false);
+                return "{\"ok\":false,\"error\":\"Camera.main not available\"}";
+            }
+
+            RenderTexture rt = null;
+            RenderTexture prevTarget = camera.targetTexture;
+            try
+            {
+                rt = RenderTexture.GetTemporary(p.Width, p.Height, 16, RenderTextureFormat.ARGB32);
+                camera.targetTexture = rt;
+                camera.Render();
+                camera.targetTexture = prevTarget;
+
+                var rtToSubmit = rt;
+                rt = null;
+                SubmitReadback(rtToSubmit, p, reason, gen, flipRows: false, isTemporalFollowUp: true);
+                return "{\"ok\":true,\"status\":\"pending\",\"mode\":\"camera-temporal\",\"width\":" + p.Width + ",\"height\":" + p.Height + "}";
+            }
+            catch (Exception ex)
+            {
+                camera.targetTexture = prevTarget;
+                if (rt != null) RenderTexture.ReleaseTemporary(rt);
+                CompleteSlot(gen, "{\"status\":\"failed\",\"error\":\"" + Escape(ex.Message) + "\"}", false);
+                return "{\"ok\":false,\"error\":\"" + Escape(ex.Message) + "\"}";
+            }
+        }
+
+        private static void SubmitReadback(RenderTexture capturedRt, PieVisualCaptureParams p, string reason, int gen, bool flipRows, bool isTemporalFollowUp)
         {
             int rtReleased = 0;
             Action releaseOnce = () =>
@@ -255,12 +346,38 @@ namespace Pie.GameUse
                         }
                         var raw = request.GetData<byte>().ToArray();
                         if (flipRows) FlipRgbaRows(raw, p.Width, p.Height);
+                        PieGameWatch.RecordVisualFrame(raw, p.Width, p.Height);
+                        long nowMs = _clockMs();
+                        PieVisualFrameDiff diff = default;
+                        if (isTemporalFollowUp && _prevRgba != null && _prevWidth == p.Width && _prevHeight == p.Height && _prevTimestampMs != long.MinValue)
+                        {
+                            diff = PieVisualAnomalyTracker.ComputeFrameDiff(_prevRgba, raw, p.Width, p.Height, nowMs - _prevTimestampMs);
+                        }
+                        if (!isTemporalFollowUp)
+                        {
+                            _prevRgba = raw;
+                            _prevWidth = p.Width;
+                            _prevHeight = p.Height;
+                            _prevTimestampMs = nowMs;
+                            Volatile.Write(ref _temporalFollowUpAvailable, 1);
+                        }
+                        else
+                        {
+                            _prevRgba = null;
+                            _prevWidth = 0;
+                            _prevHeight = 0;
+                            _prevTimestampMs = long.MinValue;
+                            Volatile.Write(ref _temporalFollowUpAvailable, 0);
+                        }
                         var encoded = ImageConversion.EncodeArrayToJPG(raw, UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8B8A8_UNorm, (uint)p.Width, (uint)p.Height, 0, p.JpegQuality);
                         string b64 = Convert.ToBase64String(encoded);
+                        string diffJson = diff.Valid ? FormatDiffJson(diff) : "";
                         string json = "{\"status\":\"done\",\"mimeType\":\"image/jpeg\",\"width\":" + p.Width
                             + ",\"height\":" + p.Height
-                            + ",\"reason\":\"" + Escape(reason ?? "")
-                            + "\",\"base64\":\"" + b64 + "\"}";
+                            + ",\"capturedAtMs\":" + nowMs.ToString(CultureInfo.InvariantCulture)
+                            + ",\"reason\":\"" + Escape(reason ?? "") + "\""
+                            + diffJson
+                            + ",\"base64\":\"" + b64 + "\"}";
                         CompleteSlot(gen, json, true);
                     }
                     catch (Exception ex)
@@ -278,6 +395,20 @@ namespace Pie.GameUse
                 releaseOnce();
                 throw;
             }
+        }
+
+        private static string FormatDiffJson(PieVisualFrameDiff diff)
+        {
+            var inv = CultureInfo.InvariantCulture;
+            return ",\"temporalDiff\":{\"dtMs\":" + diff.DtMs.ToString(inv)
+                + ",\"changedRatio\":" + Math.Round(diff.ChangedRatio, 4).ToString(inv)
+                + ",\"meanAbsDiff\":" + Math.Round(diff.MeanAbsDiff, 2).ToString(inv)
+                + ",\"centroidX\":" + Math.Round(diff.CentroidX, 4).ToString(inv)
+                + ",\"centroidY\":" + Math.Round(diff.CentroidY, 4).ToString(inv)
+                + ",\"leftMotion\":" + Math.Round(diff.LeftMotion, 4).ToString(inv)
+                + ",\"centerMotion\":" + Math.Round(diff.CenterMotion, 4).ToString(inv)
+                + ",\"rightMotion\":" + Math.Round(diff.RightMotion, 4).ToString(inv)
+                + "}";
         }
 
         internal static void FlipRgbaRows(byte[] rgba, int width, int height)
@@ -302,6 +433,7 @@ namespace Pie.GameUse
             private PieVisualCaptureParams _params;
             private string _reason;
             private int _gen;
+            private bool _isTemporalFollowUp;
             private bool _started;
             private bool _submitted;
             private bool _finished;
@@ -314,11 +446,12 @@ namespace Pie.GameUse
                 if (this != null && gameObject != null) Destroy(gameObject);
             }
 
-            internal void Begin(PieVisualCaptureParams p, string reason, int gen)
+            internal void Begin(PieVisualCaptureParams p, string reason, int gen, bool isTemporalFollowUp)
             {
                 _params = p;
                 _reason = reason;
                 _gen = gen;
+                _isTemporalFollowUp = isTemporalFollowUp;
                 _started = true;
                 StartCoroutine(CaptureAtEndOfFrame());
             }
@@ -378,7 +511,7 @@ namespace Pie.GameUse
                     _submitted = true;
                     _finished = true;
                     ClearPendingPumpIfOwner(_gen);
-                    SubmitReadback(bounceToSubmit, _params, _reason, _gen, flipRows);
+                    SubmitReadback(bounceToSubmit, _params, _reason, _gen, flipRows, _isTemporalFollowUp);
                 }
                 catch (Exception ex)
                 {
