@@ -30015,6 +30015,49 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
   var GIT_EXEC_CONFIG_KEY_RE = /^(?:core\.(?:pager|editor|sshcommand|fsmonitor|hookspath|askpass)|credential\.|diff\.external|filter\.|mergetool\.|difftool\.|sequence\.editor|protocol\.(?:ext\.)?allow)/i;
   var GIT_RISKY_ENV_RE = /^(?:GIT_ALLOW_PROTOCOL|GIT_SSH_COMMAND|GIT_SSH|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PAGER|GIT_ASKPASS|GIT_EXTERNAL_DIFF|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT)=/i;
   var GIT_EXEC_CONFIG_WARNING = "may execute arbitrary command via git config";
+  function matchPowerShellHereString(text, index) {
+    if (text[index] !== "@") return void 0;
+    const quote = text[index + 1];
+    if (quote !== '"' && quote !== "'") return void 0;
+    let pos = index + 2;
+    while (pos < text.length && (text[pos] === " " || text[pos] === "	")) pos += 1;
+    if (text[pos] === "\r" && text[pos + 1] === "\n") {
+      pos += 2;
+    } else if (text[pos] === "\n") {
+      pos += 1;
+    } else {
+      return void 0;
+    }
+    const bodyStart = pos;
+    while (pos < text.length) {
+      if (text[pos] === quote && text[pos + 1] === "@") {
+        const after = text[pos + 2];
+        if (after === void 0 || /[\s;|&)]/.test(after)) {
+          return {
+            unterminated: false,
+            kind: quote,
+            bodyStart,
+            bodyEnd: pos,
+            endIndex: pos + 1
+          };
+        }
+      }
+      const nl = text.indexOf("\n", pos);
+      if (nl === -1) break;
+      pos = nl + 1;
+    }
+    return { unterminated: true };
+  }
+  function hasUnescapedPowerShellSubexpr(text) {
+    for (let i2 = 0; i2 < text.length; i2 += 1) {
+      if (text[i2] === "`" && i2 + 1 < text.length) {
+        i2 += 1;
+        continue;
+      }
+      if (text[i2] === "$" && text[i2 + 1] === "(") return true;
+    }
+    return false;
+  }
   function splitShellSegments(command, shell = "bash") {
     const segments = [];
     let current2 = "";
@@ -30030,6 +30073,24 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
         }
         current2 += char;
         if (char === quote) quote = void 0;
+        continue;
+      }
+      if (shell === "powershell" && char === "@") {
+        const hs = matchPowerShellHereString(command, index);
+        if (hs) {
+          if (hs.unterminated) {
+            current2 += command.slice(index);
+            break;
+          }
+          current2 += command.slice(index, hs.endIndex + 1);
+          index = hs.endIndex;
+          continue;
+        }
+      }
+      if (shell === "powershell" && char === "#" && (index === 0 || /[\s;|&({]/.test(command[index - 1]))) {
+        const nl = command.indexOf("\n", index);
+        if (nl === -1) break;
+        index = nl - 1;
         continue;
       }
       if (char === '"' || shell !== "cmd" && char === "'") {
@@ -30089,6 +30150,19 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
         }
         continue;
       }
+      if (shell === "powershell" && char === "@") {
+        const hs = matchPowerShellHereString(segment, index);
+        if (hs) {
+          if (hs.unterminated) return void 0;
+          current2 += segment.slice(hs.bodyStart, hs.bodyEnd);
+          hasWord = true;
+          index = hs.endIndex;
+          continue;
+        }
+      }
+      if (shell === "powershell" && char === "#" && (index === 0 || /[\s;|&({]/.test(segment[index - 1]))) {
+        break;
+      }
       if (char === '"' || shell !== "cmd" && char === "'") {
         quote = char;
         hasWord = true;
@@ -30135,12 +30209,343 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
     }
     return words.slice(i2);
   }
-  function isSimplePowerShellCommand(command, segments) {
-    if (command.includes("$(") || command.includes("`") || command.includes("<#")) return false;
+  function parsePowerShellStaticVarAssignment(segment) {
+    const m = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\s\S]+)$/.exec(segment.trim());
+    if (!m) return void 0;
+    const varName = m[1];
+    const rhs = m[2].trim();
+    if (!rhs) return void 0;
+    if (rhs.startsWith("@")) {
+      const hs = matchPowerShellHereString(rhs, 0);
+      if (!hs || hs.unterminated || hs.endIndex !== rhs.length - 1) return void 0;
+      if (hs.kind === '"' && hasUnescapedPowerShellSubexpr(rhs.slice(hs.bodyStart, hs.bodyEnd))) return void 0;
+      return varName.toLowerCase();
+    }
+    if (rhs[0] === "'") {
+      let i2 = 1;
+      while (i2 < rhs.length) {
+        if (rhs[i2] === "'") {
+          if (rhs[i2 + 1] === "'") {
+            i2 += 2;
+            continue;
+          }
+          return i2 === rhs.length - 1 ? varName.toLowerCase() : void 0;
+        }
+        i2 += 1;
+      }
+      return void 0;
+    }
+    if (rhs[0] === '"') {
+      let i2 = 1;
+      while (i2 < rhs.length) {
+        if (rhs[i2] === "`" && i2 + 1 < rhs.length) {
+          i2 += 2;
+          continue;
+        }
+        if (rhs[i2] === "$" && rhs[i2 + 1] === "(") return void 0;
+        if (rhs[i2] === '"') {
+          if (rhs[i2 + 1] === '"') {
+            i2 += 2;
+            continue;
+          }
+          return i2 === rhs.length - 1 ? varName.toLowerCase() : void 0;
+        }
+        i2 += 1;
+      }
+      return void 0;
+    }
+    return void 0;
+  }
+  function isSafeGitMessageVarUsage(words, literalVars, consumedVars) {
+    const head = words[0] ? executableName(words[0]) : "";
+    let gitMsgSub = false;
+    if (head === "git") {
+      let i2 = 1;
+      while (i2 < words.length) {
+        const w = words[i2];
+        if (GIT_GLOBAL_VALUE_FLAGS.has(w)) {
+          i2 += 2;
+          continue;
+        }
+        if (w.startsWith("-")) {
+          i2 += 1;
+          continue;
+        }
+        const sub = w.toLowerCase();
+        gitMsgSub = sub === "commit" || sub === "merge" || sub === "tag";
+        break;
+      }
+    }
+    for (let i2 = 0; i2 < words.length; i2 += 1) {
+      const w = words[i2];
+      if (!w.startsWith("$")) continue;
+      if (w === "$?" || /^\$LASTEXITCODE$/i.test(w)) continue;
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(w);
+      if (!m || i2 === 0 || !literalVars.has(m[1].toLowerCase())) return false;
+      if (!gitMsgSub) return false;
+      const prev = words[i2 - 1] ?? "";
+      if (prev !== "-m" && prev !== "--message" && !/^-[a-zA-Z]*m$/.test(prev)) return false;
+      consumedVars.add(m[1].toLowerCase());
+    }
+    return true;
+  }
+  function splitPowerShellTokens(segment) {
+    const tokens = [];
+    let current2 = "";
+    let hasWord = false;
+    let quote;
+    let allSingleQuoted = true;
+    const flush = () => {
+      if (!hasWord) return;
+      tokens.push({ text: current2, singleQuoted: allSingleQuoted });
+      current2 = "";
+      hasWord = false;
+      allSingleQuoted = true;
+    };
+    for (let i2 = 0; i2 < segment.length; i2 += 1) {
+      const ch = segment[i2];
+      if (quote) {
+        if (quote === '"' && ch === "`" && i2 + 1 < segment.length) {
+          current2 += segment[i2 + 1];
+          i2 += 1;
+          continue;
+        }
+        if (ch === quote && segment[i2 + 1] === quote) {
+          current2 += quote;
+          i2 += 1;
+          continue;
+        }
+        if (ch === quote) {
+          quote = void 0;
+          continue;
+        }
+        current2 += ch;
+        continue;
+      }
+      if (ch === "@") {
+        const hs = matchPowerShellHereString(segment, i2);
+        if (hs) {
+          if (hs.unterminated) return void 0;
+          if (hs.kind !== "'") allSingleQuoted = false;
+          current2 += segment.slice(hs.bodyStart, hs.bodyEnd);
+          hasWord = true;
+          i2 = hs.endIndex;
+          continue;
+        }
+      }
+      if (ch === "#" && (i2 === 0 || /[\s;|&({]/.test(segment[i2 - 1]))) break;
+      if (ch === "'" || ch === '"') {
+        if (ch !== "'") allSingleQuoted = false;
+        quote = ch;
+        hasWord = true;
+        continue;
+      }
+      if (/\s/.test(ch)) {
+        flush();
+        continue;
+      }
+      allSingleQuoted = false;
+      if (ch === "`" && i2 + 1 < segment.length) {
+        current2 += segment[i2 + 1];
+        hasWord = true;
+        i2 += 1;
+        continue;
+      }
+      current2 += ch;
+      hasWord = true;
+    }
+    if (quote) return void 0;
+    flush();
+    return tokens;
+  }
+  function detectRiskyPowerShellVariableUsage(command, segments) {
+    const literalVars = /* @__PURE__ */ new Set();
+    const FS_CMD_HEADS = /* @__PURE__ */ new Set([
+      "remove-item",
+      "ri",
+      "rm",
+      "rmdir",
+      "del",
+      "erase",
+      "rd",
+      "set-content",
+      "sc",
+      "add-content",
+      "ac",
+      "out-file",
+      "clear-content",
+      "clc",
+      "tee-object",
+      "tee",
+      "new-item",
+      "ni",
+      "copy-item",
+      "cpi",
+      "cp",
+      "copy",
+      "move-item",
+      "mi",
+      "mv",
+      "move",
+      "rename-item",
+      "rni",
+      "ren"
+    ]);
+    for (const segment of segments) {
+      const assigned = parsePowerShellStaticVarAssignment(segment);
+      if (assigned) {
+        literalVars.add(assigned);
+        continue;
+      }
+      const rawTokens = splitPowerShellTokens(segment);
+      if (!rawTokens?.length) continue;
+      const rawWords = rawTokens.map((t) => t.text);
+      let idx = 0;
+      while (idx < rawWords.length && /^(?:if|else|elseif|\{|\}|\(|\))$/i.test(rawWords[idx])) idx += 1;
+      const firstAfterCtrl = rawWords[idx];
+      const nextAfterCtrl = rawTokens[idx + 1];
+      if ((firstAfterCtrl === "&" || firstAfterCtrl === ".") && nextAfterCtrl && !nextAfterCtrl.singleQuoted && /^(?:\$(?:[A-Za-z_{]|$)|\()/.test(nextAfterCtrl.text)) {
+        return { warning: "invokes a command indirectly through a PowerShell variable or expression", commandClass: "privilege_escalation" };
+      }
+      const words = stripLeadingPowerShellPrefixes(rawWords);
+      const tokenOffset = rawWords.length - words.length;
+      const tokens = rawTokens.slice(tokenOffset);
+      if (!tokens.length) continue;
+      const w0 = tokens[0].text;
+      if (!tokens[0].singleQuoted && /^\$[A-Za-z_{]/.test(w0) && w0 !== "$?" && !/^\$LASTEXITCODE$/i.test(w0)) {
+        if (tokens[1]?.text !== "=") {
+          return { warning: "invokes a PowerShell variable in command position", commandClass: "privilege_escalation" };
+        }
+        continue;
+      }
+      const isDynamicArg = (tok) => {
+        if (tok.singleQuoted) return false;
+        const w = tok.text;
+        if (w === "$?" || /^\$LASTEXITCODE$/i.test(w)) return false;
+        if (/^\$(?:[A-Za-z_{]|$)/.test(w)) return true;
+        if (/^@[A-Za-z_][A-Za-z0-9_]*$/.test(w)) return true;
+        if (w.includes("$(") || w.includes("${")) return true;
+        return false;
+      };
+      const head = executableName(w0);
+      if (head === "git") {
+        let subIdx = 1;
+        while (subIdx < tokens.length) {
+          const w = tokens[subIdx].text;
+          if (GIT_GLOBAL_VALUE_FLAGS.has(w)) {
+            subIdx += 2;
+            continue;
+          }
+          if (w.startsWith("-")) {
+            subIdx += 1;
+            continue;
+          }
+          break;
+        }
+        const sub = (tokens[subIdx]?.text ?? "").toLowerCase();
+        const isMsgSub = sub === "commit" || sub === "merge" || sub === "tag";
+        for (let i2 = 1; i2 < tokens.length; i2 += 1) {
+          const tok = tokens[i2];
+          if (!isDynamicArg(tok)) continue;
+          const prev = tokens[i2 - 1]?.text ?? "";
+          const isMsgFlag = isMsgSub && (prev === "-m" || prev === "--message" || /^-[a-zA-Z]*m$/.test(prev));
+          const varMatch = /^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(tok.text);
+          const safeLiteralVar = isMsgFlag && varMatch !== null && literalVars.has(varMatch[1].toLowerCase());
+          if (!safeLiteralVar) {
+            return { warning: "passes an unverified variable or splat to git where destructive flags may be smuggled", commandClass: "git_destructive" };
+          }
+        }
+      } else if (FS_CMD_HEADS.has(head)) {
+        for (let i2 = 1; i2 < tokens.length; i2 += 1) {
+          if (isDynamicArg(tokens[i2])) {
+            return { warning: "passes a dynamic variable or splat to a filesystem write/remove command", commandClass: "filesystem_write" };
+          }
+        }
+      }
+    }
+    if (/(?:^|[;|&\n({])\s*(?:&|\.)\s*(?:\$[A-Za-z_{]|\()/m.test(command)) {
+      return { warning: "invokes a command dynamically via PowerShell call operator", commandClass: "privilege_escalation" };
+    }
+    return void 0;
+  }
+  function stripUnquotedPowerShellBackticks(command) {
+    let out = "";
     let quote;
     for (let i2 = 0; i2 < command.length; i2 += 1) {
       const ch = command[i2];
       if (quote) {
+        out += ch;
+        if (quote === '"') {
+          if (ch === "`" && i2 + 1 < command.length) {
+            out += command[i2 + 1];
+            i2 += 1;
+            continue;
+          }
+          if (ch === '"' && command[i2 + 1] === '"') {
+            out += '"';
+            i2 += 1;
+            continue;
+          }
+        } else if (ch === "'" && command[i2 + 1] === "'") {
+          out += "'";
+          i2 += 1;
+          continue;
+        }
+        if (ch === quote) quote = void 0;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        out += ch;
+        continue;
+      }
+      if (ch === "@") {
+        const hs = matchPowerShellHereString(command, i2);
+        if (hs && !hs.unterminated) {
+          out += command.slice(i2, hs.endIndex + 1);
+          i2 = hs.endIndex;
+          continue;
+        }
+      }
+      if (ch === "`" && i2 + 1 < command.length) {
+        const next = command[i2 + 1];
+        if (next === "\r" && command[i2 + 2] === "\n") {
+          out += " ";
+          i2 += 2;
+          continue;
+        }
+        if (next === "\n") {
+          out += " ";
+          i2 += 1;
+          continue;
+        }
+        out += next;
+        i2 += 1;
+        continue;
+      }
+      out += ch;
+    }
+    return out;
+  }
+  function isSimplePowerShellCommand(command, segments) {
+    let quote;
+    for (let i2 = 0; i2 < command.length; i2 += 1) {
+      const ch = command[i2];
+      if (quote) {
+        if (quote === '"') {
+          if (ch === "`" && i2 + 1 < command.length) {
+            i2 += 1;
+            continue;
+          }
+          if (ch === "$" && command[i2 + 1] === "(") return false;
+          if (ch === '"' && command[i2 + 1] === '"') {
+            i2 += 1;
+            continue;
+          }
+        } else if (ch === "'" && command[i2 + 1] === "'") {
+          i2 += 1;
+          continue;
+        }
         if (ch === quote) quote = void 0;
         continue;
       }
@@ -30148,13 +30553,47 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
         quote = ch;
         continue;
       }
-      if (ch === "#" || ch === "@" || ch === "[" || ch === "]" || ch === "<") return false;
+      if (ch === "`" || ch === "<") return false;
+      if (ch === "#") {
+        if (i2 === 0 || /[\s;|&({]/.test(command[i2 - 1])) {
+          const nl = command.indexOf("\n", i2);
+          if (nl === -1) break;
+          i2 = nl;
+          continue;
+        }
+        return false;
+      }
+      if (ch === ":" && command[i2 + 1] === ":") return false;
+      if (ch === "[" || ch === "]") {
+        if (ch === "[" && (i2 === 0 || /[\s;|&({]/.test(command[i2 - 1]))) return false;
+        continue;
+      }
+      if (ch === "@") {
+        const hs = matchPowerShellHereString(command, i2);
+        if (hs) {
+          if (hs.unterminated) return false;
+          if (hs.kind === '"' && hasUnescapedPowerShellSubexpr(command.slice(hs.bodyStart, hs.bodyEnd))) {
+            return false;
+          }
+          i2 = hs.endIndex;
+          continue;
+        }
+        const next = command[i2 + 1] ?? "";
+        if (next === "(" || next === "{") return false;
+        const atTokenStart = i2 === 0 || /[\s;|&({]/.test(command[i2 - 1]);
+        if (atTokenStart) {
+          const token = command.slice(i2).split(/[\s;|&)}]/, 1)[0] ?? "";
+          if (/^@[A-Za-z_][A-Za-z0-9_]*$/.test(token)) return false;
+        }
+        continue;
+      }
       if (ch === ">") {
         const isStderrMerge = i2 > 0 && command[i2 - 1] === "2" && (i2 < 2 || /[\s;|&({]/.test(command[i2 - 2])) && command.slice(i2, i2 + 3) === ">&1" && (i2 + 3 >= command.length || /[\s;|&)}]/.test(command[i2 + 3]));
         if (!isStderrMerge) return false;
         continue;
       }
       if (ch === "$") {
+        if (command[i2 + 1] === "(") return false;
         if (command[i2 + 1] === "?" && (i2 + 2 >= command.length || !/[A-Za-z0-9_]/.test(command[i2 + 2]))) {
           i2 += 1;
           continue;
@@ -30163,18 +30602,33 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
           i2 += "$LASTEXITCODE".length - 1;
           continue;
         }
+        const varMatch = /^\$[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_:])/.exec(command.slice(i2));
+        if (varMatch) {
+          i2 += varMatch[0].length - 1;
+          continue;
+        }
         return false;
       }
       if (ch === "=") {
-        if (i2 === 0 || !/[A-Za-z0-9_.-]/.test(command[i2 - 1])) return false;
+        const isInlineFlag = i2 > 0 && /[A-Za-z0-9_.-]/.test(command[i2 - 1]);
+        const isStandaloneAssign = i2 > 0 && /\s/.test(command[i2 - 1]) && i2 + 1 < command.length && /\s/.test(command[i2 + 1]);
+        if (!isInlineFlag && !isStandaloneAssign) return false;
       }
     }
     if (quote) return false;
-    return segments.every((segment) => {
+    const literalVars = /* @__PURE__ */ new Set();
+    const consumedVars = /* @__PURE__ */ new Set();
+    const allValid = segments.every((segment) => {
+      const assignedVar = parsePowerShellStaticVarAssignment(segment);
+      if (assignedVar) {
+        literalVars.add(assignedVar);
+        return true;
+      }
       const rawWords = splitShellWords(segment, "powershell");
       if (!rawWords?.length) return false;
       const words = stripLeadingPowerShellPrefixes(rawWords);
       if (!words.length) return false;
+      if (words.some((w) => w === "=")) return false;
       if (words.length === 1 && /^(?:if|else)$/i.test(words[0])) return true;
       if (words.length === 1 && words[0] === "$?") return true;
       if (words.length === 3 && /^\$LASTEXITCODE$/i.test(words[0]) && /^-(?:eq|ne|gt|ge|lt|le)$/i.test(words[1]) && /^-?\d+$/.test(words[2])) {
@@ -30183,9 +30637,15 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
       if (/^exit$/i.test(words[0]) && (words.length === 1 || words.length === 2 && /^(?:-?\d+|\$LASTEXITCODE)$/i.test(words[1]))) {
         return true;
       }
+      if (!isSafeGitMessageVarUsage(words, literalVars, consumedVars)) return false;
       const head = words[0];
       return !!head && /^[A-Za-z0-9_.\\/][A-Za-z0-9_.\\/:-]*$/.test(head) && !/^(?:return|throw|exit|if|elseif|else|switch|foreach|for|while|do|until|try|catch|finally|function|filter|class|begin|process|end|trap|data|using|workflow|configuration|break|continue|inlinescript|parallel|sequence)$/i.test(head);
     });
+    if (!allValid) return false;
+    for (const v of literalVars) {
+      if (!consumedVars.has(v)) return false;
+    }
+    return true;
   }
   function decodeCmdCaretsInWord(word) {
     let out = "";
@@ -30376,10 +30836,53 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
     return { normalized: out.join(" "), riskyConfig: false };
   }
   function hasDynamicOrBraceSyntax(command, shell) {
+    if (shell === "powershell") {
+      let quote2;
+      for (let i2 = 0; i2 < command.length; i2 += 1) {
+        const ch = command[i2];
+        if (quote2) {
+          if (quote2 === '"') {
+            if (ch === "`" && i2 + 1 < command.length) {
+              i2 += 1;
+              continue;
+            }
+            if (ch === "$" && command[i2 + 1] === "(") return true;
+            if (ch === '"' && command[i2 + 1] === '"') {
+              i2 += 1;
+              continue;
+            }
+          } else if (ch === "'" && command[i2 + 1] === "'") {
+            i2 += 1;
+            continue;
+          }
+          if (ch === quote2) quote2 = void 0;
+          continue;
+        }
+        if (ch === "'" || ch === '"') {
+          quote2 = ch;
+          continue;
+        }
+        if (ch === "@") {
+          const hs = matchPowerShellHereString(command, i2);
+          if (hs) {
+            if (hs.unterminated) return true;
+            if (hs.kind === '"' && hasUnescapedPowerShellSubexpr(command.slice(hs.bodyStart, hs.bodyEnd))) {
+              return true;
+            }
+            i2 = hs.endIndex;
+            continue;
+          }
+        }
+        if (ch === "`") return true;
+        if (ch === "$" && (command[i2 + 1] === "(" || command[i2 + 1] === "{")) return true;
+        if (ch === "<" && command[i2 + 1] === "#") return true;
+        if (ch === "<" && command[i2 + 1] === "<" && command[i2 + 2] !== "<") return true;
+      }
+      return Boolean(quote2);
+    }
     if (command.includes("$(") || command.includes("`") || command.includes("${") || /(?:^|[^<])<<(?!<)/.test(command)) {
       return true;
     }
-    if (shell === "powershell") return false;
     let quote;
     for (let i2 = 0; i2 < command.length; i2 += 1) {
       const ch = command[i2];
@@ -30418,6 +30921,10 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
     };
     if (hasDynamicOrBraceSyntax(inspectedCommand, shell)) {
       scanTextAgainstPatterns(inspectedCommand);
+      if (shell === "powershell") {
+        const deobfuscated = stripUnquotedPowerShellBackticks(inspectedCommand);
+        if (deobfuscated !== inspectedCommand) scanTextAgainstPatterns(deobfuscated);
+      }
       return hits;
     }
     const segments = splitShellSegments(inspectedCommand, shell);
@@ -30561,6 +31068,11 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
     // is `Set-Variable` (`Set-Content` is `sc`); `(?<![\w.-])` prevents
     // matching file extensions like `README.md` or hyphenated flags.
     { pattern: /(?<![\w.-])\b(?:Set-Content|sc|Add-Content|ac|Out-File|Clear-Content|clc|Tee-Object|tee|Export-Csv|Export-Clixml|New-Item|ni|md|mkdir|Copy-Item|cpi|cp|copy|Move-Item|mi|mv|move|Rename-Item|rni|ren)\b/i, warning: "may write or overwrite files", commandClass: "filesystem_write" },
+    { pattern: /\[(?:System\.)?IO\.(?:File|Directory)\s*\]\s*::\s*(?:Write|Append|Delete|Move|Copy)/i, warning: "may write or delete files via .NET IO", commandClass: "filesystem_write" },
+    { pattern: /\[(?!\s*(?:System\.)?Console\s*\]\s*::\s*(?:Error|Out|OutputEncoding|InputEncoding|Write|WriteLine)\b)(?!\s*(?:System\.)?Text\.Encoding\s*\])[^\]]+\]\s*::/i, warning: "invokes a .NET static method directly", commandClass: "privilege_escalation" },
+    { pattern: /\bNew-Object\b[^;\n|]*(?:IO\.StreamWriter|IO\.FileStream|IO\.FileInfo)/i, warning: "creates a .NET file stream or writer", commandClass: "filesystem_write" },
+    { pattern: /\bNew-Object\b[^;\n|]*(?:-ComObject\b|Net\.WebClient|Diagnostics\.Process|ScriptBlock)/i, warning: "instantiates a privileged COM or .NET object", commandClass: "privilege_escalation" },
+    { pattern: /\$env:(?:GIT_ALLOW_PROTOCOL|GIT_SSH_COMMAND|GIT_SSH|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PAGER|GIT_ASKPASS|GIT_EXTERNAL_DIFF|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT)\s*=/i, warning: "may execute arbitrary command via git environment variable", commandClass: "git_destructive" },
     { pattern: /\b(Set-ExecutionPolicy|Start-Process\b[^;\n|]*-Verb\s+RunAs)\b/i, warning: "may change execution policy or request elevation", commandClass: "privilege_escalation" },
     { pattern: /\b(Stop-Computer|Restart-Computer)\b/i, warning: "may stop or restart the machine", commandClass: "infra_destructive" },
     { pattern: /(^|[;|&\n])\s*(?:Invoke-Expression|iex)\b/i, warning: "evaluates a dynamically constructed string as code", commandClass: "privilege_escalation" },
@@ -30600,6 +31112,20 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
       }
       if (ch === "'" || ch === '"') {
         quote = ch;
+        continue;
+      }
+      if (ch === "@") {
+        const hs = matchPowerShellHereString(command, i2);
+        if (hs) {
+          if (hs.unterminated) return true;
+          i2 = hs.endIndex;
+          continue;
+        }
+      }
+      if (ch === "#" && (i2 === 0 || /[\s;|&({]/.test(command[i2 - 1]))) {
+        const nl = command.indexOf("\n", i2);
+        if (nl === -1) break;
+        i2 = nl;
         continue;
       }
       if (ch === "`" && i2 + 1 < command.length) {
@@ -30689,11 +31215,11 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
     return { recursive, force, targets };
   }
   var COMMAND_POSITION_RM_RECURSIVE_PATTERN = /^rm\s+-[a-zA-Z]*[rR]/;
-  function recursiveRemoveWarnings(command) {
+  function recursiveRemoveWarnings(command, shell = "bash") {
     const found = [];
     const warnings = [];
-    for (const segment of splitShellSegments(command)) {
-      const words = splitShellWords(segment);
+    for (const segment of splitShellSegments(command, shell)) {
+      const words = splitShellWords(segment, shell);
       if (words) {
         const scan = scanRmInvocation(words);
         if (scan?.recursive) found.push({ scan });
@@ -30942,10 +31468,10 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
     }
     return false;
   }
-  function dynamicExecutionWarnings(command) {
+  function dynamicExecutionWarnings(command, shell = "bash") {
     const warnings = [];
-    for (const segment of splitShellSegments(command)) {
-      const words = splitShellWords(segment);
+    for (const segment of splitShellSegments(command, shell)) {
+      const words = splitShellWords(segment, shell);
       if (words) {
         if (hasDynamicExecutionInvocation(words)) warnings.push(DYNAMIC_EXECUTION_WARNING);
         continue;
@@ -30988,7 +31514,7 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
     let commandClass = "unknown_shell";
     let destructive = false;
     const destructivePatterns = shell === "cmd" ? [...CMD_DESTRUCTIVE_PATTERNS, ...DESTRUCTIVE_PATTERNS] : DESTRUCTIVE_PATTERNS;
-    const removeWarnings = recursiveRemoveWarnings(inspectedCommand);
+    const removeWarnings = recursiveRemoveWarnings(inspectedCommand, shell);
     if (removeWarnings.length > 0) {
       if (shell === "bash" && isStaticallyScopedRecursiveForceRemove(inspectedCommand, options)) {
         commandClass = "filesystem_write";
@@ -30998,7 +31524,7 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
         destructive = true;
       }
     }
-    const dynamicWarnings = dynamicExecutionWarnings(inspectedCommand);
+    const dynamicWarnings = dynamicExecutionWarnings(inspectedCommand, shell);
     if (dynamicWarnings.length > 0) {
       warnings.push(...dynamicWarnings);
       commandClass = "unknown_shell";
@@ -31011,10 +31537,17 @@ ${SUBAGENT_FINALIZATION_HINT}` } : context, options);
         destructive = true;
       }
       const segments = splitShellSegments(command, shell);
+      const riskyVar = detectRiskyPowerShellVariableUsage(command, segments);
+      if (riskyVar) {
+        warnings.push(riskyVar.warning);
+        commandClass = riskyVar.commandClass;
+        destructive = true;
+      }
       const simple = isSimplePowerShellCommand(command, segments);
       if (!simple) {
+        const deobfuscated = stripUnquotedPowerShellBackticks(command);
         for (const entry of POWERSHELL_DESTRUCTIVE_PATTERNS) {
-          if (!entry.pattern.test(command)) continue;
+          if (!entry.pattern.test(command) && (deobfuscated === command || !entry.pattern.test(deobfuscated))) continue;
           warnings.push(entry.warning);
           commandClass = entry.commandClass;
           destructive = true;
