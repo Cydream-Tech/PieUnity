@@ -244,7 +244,7 @@ npm run verify:unity:package-release
 The shipped runtime bridge is a tracked Unity `TextAsset` contract, not an ad-hoc local file.
 
 - Canonical runtime asset: `Resources/pie/core.bytes`
-- Required tracked generated artifacts: `core.bytes`, `core.bytes.meta`, `typescript-compiler.bytes`, `typescript-compiler.bytes.meta`
+- Required tracked generated artifacts: `core.bytes`, `core.bytes.meta`, `typescript-compiler.bytes`, `typescript-compiler.bytes.meta`, `mod-guards.bytes`, `mod-guards.bytes.meta`
 - Source maps are not shipped or tracked in release artifacts
 - `core.js` is not a supported shipped runtime asset and must not appear in source or exported packages
 - Run `npm run build:unity` after changing `src/` or the Unity bundle build pipeline

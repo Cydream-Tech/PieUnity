@@ -349,7 +349,7 @@ namespace Pie
         {
             var registered = ActiveLocalTranscriber;
             if (registered == null)
-                return "No local voice transcriber is registered. Install com.pie.voice.local and a local ASR model.";
+                return "No local voice transcriber is registered. Install com.pie.voice.local via Unity Package Manager (https://github.com/Cydream-Tech/PieVoiceLocal.git) and run 'Pie / Voice / Setup Local Runtime & Models...' in the Unity Editor.";
             var status = string.IsNullOrWhiteSpace(registered.StatusMessage)
                 ? "not ready"
                 : registered.StatusMessage;
