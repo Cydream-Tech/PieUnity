@@ -243,11 +243,16 @@ namespace Pie
 {
     using System;
     using System.Collections.Concurrent;
+    using System.Diagnostics;
     using System.Threading;
 
     // Merged from Runtime/PieDevRpcDispatcher.cs
     public static class PieDevRpcDispatcher
     {
+        public const int MaxQueueDepth = 64;
+        public const int MaxItemsPerTick = 8;
+        public const double MaxTickBudgetMs = 8.0;
+
         private sealed class WorkItem
         {
             public Func<string> action;
@@ -259,13 +264,24 @@ namespace Pie
 
         private static readonly ConcurrentQueue<WorkItem> Queue = new ConcurrentQueue<WorkItem>();
         private static int _mainThreadId = -1;
+        private static int _pendingCount;
+        private static long _lastTickTimestampUtcMs;
+        private static Action _onTick;
 
         public static int MainThreadId => _mainThreadId;
         public static int CurrentThreadId => Thread.CurrentThread.ManagedThreadId;
+        public static int PendingCount => Volatile.Read(ref _pendingCount);
+        public static long LastTickTimestampUtcMs => Volatile.Read(ref _lastTickTimestampUtcMs);
+
+        public static void RegisterTickHook(Action hook)
+        {
+            Volatile.Write(ref _onTick, hook);
+        }
 
         public static void InitializeMainThread()
         {
             _mainThreadId = Thread.CurrentThread.ManagedThreadId;
+            Volatile.Write(ref _lastTickTimestampUtcMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         }
 
         public static string InvokeSync(Func<string> action, int timeoutMs = 5000)
@@ -275,6 +291,12 @@ namespace Pie
 
             if (Thread.CurrentThread.ManagedThreadId == _mainThreadId)
                 return action();
+
+            if (Interlocked.Increment(ref _pendingCount) > MaxQueueDepth)
+            {
+                Interlocked.Decrement(ref _pendingCount);
+                throw new InvalidOperationException("RPC_QUEUE_FULL: Unity main-thread RPC queue capacity exceeded.");
+            }
 
             var item = new WorkItem
             {
@@ -297,13 +319,20 @@ namespace Pie
 
         public static void Tick()
         {
-            while (Queue.TryDequeue(out var item))
+            Volatile.Write(ref _lastTickTimestampUtcMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            Volatile.Read(ref _onTick)?.Invoke();
+
+            var executed = 0;
+            var stopwatch = Stopwatch.StartNew();
+            while (executed < MaxItemsPerTick && stopwatch.Elapsed.TotalMilliseconds < MaxTickBudgetMs && Queue.TryDequeue(out var item))
             {
+                Interlocked.Decrement(ref _pendingCount);
                 if (Interlocked.CompareExchange(ref item.state, 1, 0) != 0)
                 {
                     item.done.Set();
                     continue;
                 }
+                executed++;
                 try
                 {
                     item.result = item.action();
@@ -343,8 +372,14 @@ namespace Pie
         private static volatile bool _domainReloadPending;
         private const int ScriptRunPollIntervalMs = 25;
         private const int ScriptRunMainThreadTimeoutMs = 5000;
-        private const int HealthMainThreadTimeoutMs = 750;
         private const int ShutdownWaitMs = 750;
+        private const int MaxConcurrentConnections = 32;
+        private const int MaxRequestBodyReadTimeoutMs = 5000;
+        private const long HealthSnapshotRefreshIntervalMs = 250;
+        private const long MainThreadStaleThresholdMs = 1500;
+        private static int _activeConnections;
+        private static volatile string _cachedHealthJson;
+        private static long _lastHealthSnapshotUnixMs;
 
         [Serializable]
         private class ScriptRunStatusPayload
@@ -398,6 +433,9 @@ namespace Pie
 
                     _cts = new CancellationTokenSource();
                     _listener = StartListener();
+                    _cachedHealthJson = null;
+                    Volatile.Write(ref _lastHealthSnapshotUnixMs, 0);
+                    PieDevRpcDispatcher.RegisterTickHook(RefreshCachedHealthSnapshotOnMainThread);
                     _loopTask = Task.Run(() => AcceptLoop(_cts.Token));
                     _domainReloadPending = false;
                     PieDiagnostics.Info($"[PieDevRpcServer] Listening on http://localhost:{Port}/");
@@ -437,6 +475,7 @@ namespace Pie
                 }
                 try { _cts?.Cancel(); } catch { }
                 try { _listener?.Close(); } catch { }
+                PieDevRpcDispatcher.RegisterTickHook(null);
 
                 _listener = null;
                 _cts = null;
@@ -461,6 +500,44 @@ namespace Pie
             }
         }
 
+        internal static void RefreshCachedHealthSnapshotOnMainThread()
+        {
+            if (_domainReloadPending)
+                return;
+
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var last = Volatile.Read(ref _lastHealthSnapshotUnixMs);
+            if (_cachedHealthJson != null && now - last < HealthSnapshotRefreshIntervalMs)
+                return;
+
+            try
+            {
+                _cachedHealthJson = BuildHealthJson(true);
+                Volatile.Write(ref _lastHealthSnapshotUnixMs, now);
+            }
+            catch
+            {
+                // Keep previous snapshot or allow stale fallback on next probe.
+            }
+        }
+
+        private static string GetCachedHealthJson()
+        {
+            if (_domainReloadPending)
+                return BuildHealthJson(false, "Unity domain reload in progress.");
+
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var lastTick = PieDevRpcDispatcher.LastTickTimestampUtcMs;
+            var cached = _cachedHealthJson;
+            if (!string.IsNullOrEmpty(cached) && lastTick > 0 && (now - lastTick) <= MainThreadStaleThresholdMs)
+                return cached;
+
+            var reason = lastTick <= 0
+                ? "Unity main thread health snapshot is not yet initialized."
+                : $"Unity main thread has not ticked for {now - lastTick}ms.";
+            return BuildHealthJson(false, reason);
+        }
+
         private static async Task AcceptLoop(CancellationToken token)
         {
             while (!token.IsCancellationRequested)
@@ -477,11 +554,35 @@ namespace Pie
                     break;
                 }
 
-                _ = Task.Run(() => HandleContext(context), token);
+                if (Interlocked.Increment(ref _activeConnections) > MaxConcurrentConnections)
+                {
+                    Interlocked.Decrement(ref _activeConnections);
+                    try
+                    {
+                        WriteJson(context.Response, 503, "{\"ok\":false,\"errorCode\":\"RPC_BUSY\",\"error\":\"Too many concurrent RPC connections.\"}");
+                    }
+                    catch
+                    {
+                        // Ignore response write errors while shedding excess load.
+                    }
+                    continue;
+                }
+
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        HandleContext(context, token);
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref _activeConnections);
+                    }
+                }, token);
             }
         }
 
-        private static void HandleContext(HttpListenerContext context)
+        private static void HandleContext(HttpListenerContext context, CancellationToken serverToken)
         {
             try
             {
@@ -495,19 +596,10 @@ namespace Pie
                 var path = request.Url.AbsolutePath ?? "/";
                 if (string.Equals(path, "/health", StringComparison.Ordinal))
                 {
-                    string healthJson;
-                    try
-                    {
-                        // Keep health as a bounded readiness probe. Do not call into PuerTS/JS
-                        // or agent/session code here; doing so during reload can enter V8 while
-                        // Unity is unloading the AppDomain and recreate the resume hang/crash.
-                        healthJson = PieDevRpcDispatcher.InvokeSync(() => BuildHealthJson(true), HealthMainThreadTimeoutMs);
-                    }
-                    catch (Exception ex)
-                    {
-                        healthJson = BuildHealthJson(false, ex.Message);
-                    }
-                    WriteJson(context.Response, 200, healthJson);
+                    // Serve /health from the cached main-thread snapshot without
+                    // enqueuing main-thread dispatcher work, so unauthenticated
+                    // health probes cannot starve or flood the Unity main thread.
+                    WriteJson(context.Response, 200, GetCachedHealthJson());
                     return;
                 }
 
@@ -548,7 +640,7 @@ namespace Pie
                         WriteJson(context.Response, 405, "{\"ok\":false,\"errorCode\":\"METHOD_NOT_ALLOWED\",\"error\":\"POST is required for /tool endpoints.\"}");
                         return;
                     }
-                    if (!TryReadJsonObjectBody(request, out var toolBody, out var toolBodyStatus, out var toolBodyCode, out var toolBodyError))
+                    if (!TryReadJsonObjectBody(request, serverToken, out var toolBody, out var toolBodyStatus, out var toolBodyCode, out var toolBodyError))
                     {
                         WriteJson(context.Response, toolBodyStatus, $"{{\"ok\":false,\"errorCode\":\"{toolBodyCode}\",\"error\":\"{EscapeJson(toolBodyError)}\"}}");
                         return;
@@ -575,7 +667,7 @@ namespace Pie
                     return;
                 }
 
-                if (!TryReadJsonObjectBody(request, out var body, out var bodyStatus, out var bodyCode, out var bodyError))
+                if (!TryReadJsonObjectBody(request, serverToken, out var body, out var bodyStatus, out var bodyCode, out var bodyError))
                 {
                     WriteJson(context.Response, bodyStatus, $"{{\"ok\":false,\"errorCode\":\"{bodyCode}\",\"error\":\"{EscapeJson(bodyError)}\"}}");
                     return;
@@ -591,6 +683,11 @@ namespace Pie
                 else
                     PieDiagnostics.Warning("[PieDevRpcServer] Request thread was aborted.");
                 throw;
+            }
+            catch (InvalidOperationException ex) when (ex.Message != null && ex.Message.StartsWith("RPC_QUEUE_FULL", StringComparison.Ordinal))
+            {
+                PieDiagnostics.Warning($"[PieDevRpcServer] {ex.Message}");
+                WriteJson(context.Response, 503, $"{{\"ok\":false,\"errorCode\":\"RPC_QUEUE_FULL\",\"error\":\"{EscapeJson(ex.Message)}\"}}");
             }
             catch (Exception ex)
             {
@@ -741,6 +838,7 @@ namespace Pie
 
         private static bool TryReadJsonObjectBody(
             HttpListenerRequest request,
+            CancellationToken serverToken,
             out string body,
             out int statusCode,
             out string errorCode,
@@ -760,9 +858,52 @@ namespace Pie
 
             using var buffer = new MemoryStream();
             var chunk = new byte[8192];
-            int read;
-            while ((read = request.InputStream.Read(chunk, 0, chunk.Length)) > 0)
+            var deadline = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
             {
+                var remainingMs = MaxRequestBodyReadTimeoutMs - (int)deadline.ElapsedMilliseconds;
+                if (remainingMs <= 0)
+                {
+                    statusCode = 408;
+                    errorCode = "REQUEST_TIMEOUT";
+                    error = $"Timed out reading request body after {MaxRequestBodyReadTimeoutMs}ms.";
+                    return false;
+                }
+
+                int read;
+                try
+                {
+                    var readTask = request.InputStream.ReadAsync(chunk, 0, chunk.Length, serverToken);
+                    var delayTask = Task.Delay(remainingMs, serverToken);
+                    var completed = Task.WhenAny(readTask, delayTask).GetAwaiter().GetResult();
+                    if (completed != readTask)
+                    {
+                        try { request.InputStream.Close(); } catch { }
+                        if (serverToken.IsCancellationRequested)
+                        {
+                            statusCode = 503;
+                            errorCode = "SERVER_STOPPING";
+                            error = "Dev RPC server is stopping.";
+                            return false;
+                        }
+                        statusCode = 408;
+                        errorCode = "REQUEST_TIMEOUT";
+                        error = $"Timed out reading request body after {MaxRequestBodyReadTimeoutMs}ms.";
+                        return false;
+                    }
+                    read = readTask.GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException)
+                {
+                    statusCode = 503;
+                    errorCode = "SERVER_STOPPING";
+                    error = "Dev RPC server is stopping.";
+                    return false;
+                }
+
+                if (read <= 0)
+                    break;
+
                 if (buffer.Length + read > MaxRequestBodyBytes)
                 {
                     statusCode = 413;
@@ -2125,7 +2266,7 @@ namespace Pie
     // Merged from Runtime/UnityCapabilities/PieUnityCapabilitiesConstants.cs
     public static class PieUnityCapabilitiesConstants
     {
-        public const string Version = "0.1.69";
+        public const string Version = "0.1.70";
         public const int DefaultPort = 8091;
         public const int MaxPort = 8100;
         public const int RegistryTtlSeconds = 120;
@@ -4817,6 +4958,7 @@ namespace Pie
     using System;
     using System.Collections.Generic;
     using System.IO;
+    using System.Runtime.InteropServices;
     using System.Text;
     using UnityEngine;
 
@@ -5033,13 +5175,240 @@ namespace Pie
             return (projectPath ?? "").Replace("\\", "/").Trim();
         }
 
+        private const uint PosixDirMode0700 = 0x1C0; // 0700
+        private const uint PosixFileMode0600 = 0x180; // 0600
+        private const int PosixEexist = 17;
+
+        private const uint WinTokenQuery = 0x0008;
+        private const int WinTokenUserClass = 1;
+        private const uint WinSddlRevision1 = 1;
+        private const int WinSeFileObject = 1;
+        private const uint WinDaclSecurityInformation = 0x00000004;
+        private const uint WinProtectedDaclSecurityInformation = 0x80000000;
+
+        [DllImport("libc", EntryPoint = "chmod", SetLastError = true)]
+        private static extern int PosixChmod(byte[] pathname, uint mode);
+
+        [DllImport("libc", EntryPoint = "mkdir", SetLastError = true)]
+        private static extern int PosixMkdir(byte[] pathname, uint mode);
+
+        [DllImport("libc", EntryPoint = "rename", SetLastError = true)]
+        private static extern int PosixRename(byte[] oldpath, byte[] newpath);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr LocalFree(IntPtr hMem);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(
+            IntPtr tokenHandle,
+            int tokenInformationClass,
+            IntPtr tokenInformation,
+            uint tokenInformationLength,
+            out uint returnLength);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr stringSid);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string stringSecurityDescriptor,
+            uint stringSDRevision,
+            out IntPtr securityDescriptor,
+            IntPtr securityDescriptorSize);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetSecurityDescriptorDacl(
+            IntPtr pSecurityDescriptor,
+            out bool bDaclPresent,
+            out IntPtr pDacl,
+            out bool bDaclDefaulted);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint SetNamedSecurityInfoW(
+            string pObjectName,
+            int objectType,
+            uint securityInfo,
+            IntPtr psidOwner,
+            IntPtr psidGroup,
+            IntPtr pDacl,
+            IntPtr pSacl);
+
+        private static bool IsPosixPlatform()
+        {
+            return RuntimeInformation.IsOSPlatform(OSPlatform.OSX)
+                || RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
+        }
+
+        private static byte[] ToNullTerminatedUtf8(string value)
+        {
+            var byteCount = Encoding.UTF8.GetByteCount(value);
+            var buffer = new byte[byteCount + 1];
+            Encoding.UTF8.GetBytes(value, 0, value.Length, buffer, 0);
+            buffer[byteCount] = 0;
+            return buffer;
+        }
+
+        private static void AssertNotReparsePoint(string path, string kind)
+        {
+            if (File.Exists(path) || Directory.Exists(path))
+            {
+                var attrs = File.GetAttributes(path);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException($"Refusing to use symlink/reparse point {kind} for Unity RPC credentials: {path}");
+            }
+        }
+
+        private static string GetCurrentWindowsUserSid()
+        {
+            IntPtr tokenHandle = IntPtr.Zero;
+            IntPtr tokenInfoBuffer = IntPtr.Zero;
+            IntPtr stringSidPtr = IntPtr.Zero;
+            try
+            {
+                if (!OpenProcessToken(GetCurrentProcess(), WinTokenQuery, out tokenHandle))
+                    throw new IOException($"OpenProcessToken failed with Win32 error {Marshal.GetLastWin32Error()}.");
+
+                uint needed = 0;
+                GetTokenInformation(tokenHandle, WinTokenUserClass, IntPtr.Zero, 0, out needed);
+                if (needed == 0)
+                    throw new IOException($"GetTokenInformation size query failed with Win32 error {Marshal.GetLastWin32Error()}.");
+
+                tokenInfoBuffer = Marshal.AllocHGlobal((int)needed);
+                if (!GetTokenInformation(tokenHandle, WinTokenUserClass, tokenInfoBuffer, needed, out _))
+                    throw new IOException($"GetTokenInformation failed with Win32 error {Marshal.GetLastWin32Error()}.");
+
+                // TOKEN_USER starts with SID_AND_ATTRIBUTES { IntPtr Sid; uint Attributes; }
+                var userSidPtr = Marshal.ReadIntPtr(tokenInfoBuffer);
+                if (userSidPtr == IntPtr.Zero)
+                    throw new IOException("Resolved Windows user SID pointer was null.");
+
+                if (!ConvertSidToStringSidW(userSidPtr, out stringSidPtr) || stringSidPtr == IntPtr.Zero)
+                    throw new IOException($"ConvertSidToStringSidW failed with Win32 error {Marshal.GetLastWin32Error()}.");
+
+                var sid = Marshal.PtrToStringUni(stringSidPtr);
+                if (string.IsNullOrWhiteSpace(sid))
+                    throw new IOException("Resolved Windows user SID string was empty.");
+                return sid;
+            }
+            finally
+            {
+                if (stringSidPtr != IntPtr.Zero) LocalFree(stringSidPtr);
+                if (tokenInfoBuffer != IntPtr.Zero) Marshal.FreeHGlobal(tokenInfoBuffer);
+                if (tokenHandle != IntPtr.Zero) CloseHandle(tokenHandle);
+            }
+        }
+
+        private static void ApplyWindowsPrivateAcl(string path, bool isDirectory)
+        {
+            var userSid = GetCurrentWindowsUserSid();
+            var sddl = isDirectory
+                ? $"D:P(A;OICI;FA;;;{userSid})"
+                : $"D:P(A;;FA;;;{userSid})";
+
+            IntPtr sdPtr = IntPtr.Zero;
+            try
+            {
+                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, WinSddlRevision1, out sdPtr, IntPtr.Zero) || sdPtr == IntPtr.Zero)
+                    throw new IOException($"ConvertStringSecurityDescriptorToSecurityDescriptorW failed with Win32 error {Marshal.GetLastWin32Error()}.");
+
+                if (!GetSecurityDescriptorDacl(sdPtr, out var daclPresent, out var daclPtr, out _) || !daclPresent || daclPtr == IntPtr.Zero)
+                    throw new IOException($"GetSecurityDescriptorDacl failed with Win32 error {Marshal.GetLastWin32Error()}.");
+
+                var status = SetNamedSecurityInfoW(
+                    path,
+                    WinSeFileObject,
+                    WinDaclSecurityInformation | WinProtectedDaclSecurityInformation,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    daclPtr,
+                    IntPtr.Zero);
+                if (status != 0)
+                    throw new IOException($"SetNamedSecurityInfoW failed with Win32 error {status} for {path}.");
+            }
+            finally
+            {
+                if (sdPtr != IntPtr.Zero) LocalFree(sdPtr);
+            }
+        }
+
+        private static void EnsurePrivateDirectory(string directoryPath)
+        {
+            if (string.IsNullOrWhiteSpace(directoryPath))
+                throw new InvalidOperationException("Instances directory path is empty.");
+
+            var parentDir = Path.GetDirectoryName(directoryPath);
+            if (!string.IsNullOrWhiteSpace(parentDir) && !Directory.Exists(parentDir))
+                Directory.CreateDirectory(parentDir);
+
+            AssertNotReparsePoint(directoryPath, "directory");
+
+            if (IsPosixPlatform())
+            {
+                var utf8Path = ToNullTerminatedUtf8(directoryPath);
+                if (!Directory.Exists(directoryPath))
+                {
+                    if (PosixMkdir(utf8Path, PosixDirMode0700) != 0)
+                    {
+                        var errno = Marshal.GetLastWin32Error();
+                        if (errno != PosixEexist && !Directory.Exists(directoryPath))
+                            throw new IOException($"Failed to create private instances directory ({directoryPath}), errno={errno}.");
+                    }
+                }
+                AssertNotReparsePoint(directoryPath, "directory");
+                if (PosixChmod(utf8Path, PosixDirMode0700) != 0)
+                    throw new IOException($"Failed to enforce 0700 permissions on instances directory ({directoryPath}), errno={Marshal.GetLastWin32Error()}.");
+                return;
+            }
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                Directory.CreateDirectory(directoryPath);
+                AssertNotReparsePoint(directoryPath, "directory");
+                ApplyWindowsPrivateAcl(directoryPath, isDirectory: true);
+                return;
+            }
+
+            throw new PlatformNotSupportedException("Cannot enforce user-private permissions for Unity RPC instance directory on this platform.");
+        }
+
+        private static void EnforcePrivateFilePermissions(string filePath)
+        {
+            AssertNotReparsePoint(filePath, "file");
+
+            if (IsPosixPlatform())
+            {
+                var utf8Path = ToNullTerminatedUtf8(filePath);
+                if (PosixChmod(utf8Path, PosixFileMode0600) != 0)
+                    throw new IOException($"Failed to enforce 0600 permissions on instance file ({filePath}), errno={Marshal.GetLastWin32Error()}.");
+                return;
+            }
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                ApplyWindowsPrivateAcl(filePath, isDirectory: false);
+                return;
+            }
+
+            throw new PlatformNotSupportedException("Cannot enforce user-private permissions for Unity RPC instance file on this platform.");
+        }
+
         private static void WriteInstanceFile(PieUnityInstance instance)
         {
             if (!IsValidIdentity(instance))
                 throw new InvalidOperationException("Cannot register a Unity instance without a valid identity.");
 
-            Directory.CreateDirectory(PieUnityCapabilitiesConstants.InstancesDirectory);
+            EnsurePrivateDirectory(PieUnityCapabilitiesConstants.InstancesDirectory);
             var targetPath = BuildInstanceFilePath(instance);
+            AssertNotReparsePoint(targetPath, "file");
             var json = JsonUtility.ToJson(instance, true);
             var tempPath = targetPath + "." + System.Diagnostics.Process.GetCurrentProcess().Id + "." + Guid.NewGuid().ToString("N") + ".tmp";
 
@@ -5048,22 +5417,68 @@ namespace Pie
             {
                 try
                 {
-                    using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.Read))
-                    using (var writer = new StreamWriter(stream, new UTF8Encoding(true)))
+                    using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     {
-                        writer.Write(json);
-                        writer.Flush();
-                        stream.Flush(true);
+                        // Lock down permissions BEFORE writing the bearer token payload.
+                        EnforcePrivateFilePermissions(tempPath);
+                        using (var writer = new StreamWriter(stream, new UTF8Encoding(true)))
+                        {
+                            writer.Write(json);
+                            writer.Flush();
+                            stream.Flush(true);
+                        }
                     }
 
-                    if (File.Exists(targetPath))
+                    AssertNotReparsePoint(targetPath, "file");
+                    if (IsPosixPlatform())
+                    {
+                        if (PosixRename(ToNullTerminatedUtf8(tempPath), ToNullTerminatedUtf8(targetPath)) != 0)
+                            throw new IOException($"POSIX atomic rename failed for {targetPath}, errno={Marshal.GetLastWin32Error()}.");
+                    }
+                    else if (File.Exists(targetPath))
+                    {
                         File.Replace(tempPath, targetPath, null, true);
+                    }
                     else
+                    {
                         File.Move(tempPath, targetPath);
+                    }
+
+                    try
+                    {
+                        EnforcePrivateFilePermissions(targetPath);
+                    }
+                    catch
+                    {
+                        // Fail closed: never leave an instance bearer token file with unverified permissions.
+                        try
+                        {
+                            if (File.Exists(targetPath))
+                                File.Delete(targetPath);
+                        }
+                        catch
+                        {
+                            // Best-effort cleanup on fail-closed path.
+                        }
+                        throw;
+                    }
 
                     if (File.Exists(tempPath))
                         File.Delete(tempPath);
                     return;
+                }
+                catch (PlatformNotSupportedException)
+                {
+                    try
+                    {
+                        if (File.Exists(tempPath))
+                            File.Delete(tempPath);
+                    }
+                    catch
+                    {
+                        // Ignore temp cleanup failures.
+                    }
+                    throw;
                 }
                 catch (Exception ex)
                 {

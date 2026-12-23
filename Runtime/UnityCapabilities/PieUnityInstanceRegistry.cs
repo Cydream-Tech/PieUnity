@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using UnityEngine;
 
@@ -219,13 +220,240 @@ namespace Pie
             return (projectPath ?? "").Replace("\\", "/").Trim();
         }
 
+        private const uint PosixDirMode0700 = 0x1C0; // 0700
+        private const uint PosixFileMode0600 = 0x180; // 0600
+        private const int PosixEexist = 17;
+
+        private const uint WinTokenQuery = 0x0008;
+        private const int WinTokenUserClass = 1;
+        private const uint WinSddlRevision1 = 1;
+        private const int WinSeFileObject = 1;
+        private const uint WinDaclSecurityInformation = 0x00000004;
+        private const uint WinProtectedDaclSecurityInformation = 0x80000000;
+
+        [DllImport("libc", EntryPoint = "chmod", SetLastError = true)]
+        private static extern int PosixChmod(byte[] pathname, uint mode);
+
+        [DllImport("libc", EntryPoint = "mkdir", SetLastError = true)]
+        private static extern int PosixMkdir(byte[] pathname, uint mode);
+
+        [DllImport("libc", EntryPoint = "rename", SetLastError = true)]
+        private static extern int PosixRename(byte[] oldpath, byte[] newpath);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr LocalFree(IntPtr hMem);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(
+            IntPtr tokenHandle,
+            int tokenInformationClass,
+            IntPtr tokenInformation,
+            uint tokenInformationLength,
+            out uint returnLength);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr stringSid);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string stringSecurityDescriptor,
+            uint stringSDRevision,
+            out IntPtr securityDescriptor,
+            IntPtr securityDescriptorSize);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetSecurityDescriptorDacl(
+            IntPtr pSecurityDescriptor,
+            out bool bDaclPresent,
+            out IntPtr pDacl,
+            out bool bDaclDefaulted);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint SetNamedSecurityInfoW(
+            string pObjectName,
+            int objectType,
+            uint securityInfo,
+            IntPtr psidOwner,
+            IntPtr psidGroup,
+            IntPtr pDacl,
+            IntPtr pSacl);
+
+        private static bool IsPosixPlatform()
+        {
+            return RuntimeInformation.IsOSPlatform(OSPlatform.OSX)
+                || RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
+        }
+
+        private static byte[] ToNullTerminatedUtf8(string value)
+        {
+            var byteCount = Encoding.UTF8.GetByteCount(value);
+            var buffer = new byte[byteCount + 1];
+            Encoding.UTF8.GetBytes(value, 0, value.Length, buffer, 0);
+            buffer[byteCount] = 0;
+            return buffer;
+        }
+
+        private static void AssertNotReparsePoint(string path, string kind)
+        {
+            if (File.Exists(path) || Directory.Exists(path))
+            {
+                var attrs = File.GetAttributes(path);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException($"Refusing to use symlink/reparse point {kind} for Unity RPC credentials: {path}");
+            }
+        }
+
+        private static string GetCurrentWindowsUserSid()
+        {
+            IntPtr tokenHandle = IntPtr.Zero;
+            IntPtr tokenInfoBuffer = IntPtr.Zero;
+            IntPtr stringSidPtr = IntPtr.Zero;
+            try
+            {
+                if (!OpenProcessToken(GetCurrentProcess(), WinTokenQuery, out tokenHandle))
+                    throw new IOException($"OpenProcessToken failed with Win32 error {Marshal.GetLastWin32Error()}.");
+
+                uint needed = 0;
+                GetTokenInformation(tokenHandle, WinTokenUserClass, IntPtr.Zero, 0, out needed);
+                if (needed == 0)
+                    throw new IOException($"GetTokenInformation size query failed with Win32 error {Marshal.GetLastWin32Error()}.");
+
+                tokenInfoBuffer = Marshal.AllocHGlobal((int)needed);
+                if (!GetTokenInformation(tokenHandle, WinTokenUserClass, tokenInfoBuffer, needed, out _))
+                    throw new IOException($"GetTokenInformation failed with Win32 error {Marshal.GetLastWin32Error()}.");
+
+                // TOKEN_USER starts with SID_AND_ATTRIBUTES { IntPtr Sid; uint Attributes; }
+                var userSidPtr = Marshal.ReadIntPtr(tokenInfoBuffer);
+                if (userSidPtr == IntPtr.Zero)
+                    throw new IOException("Resolved Windows user SID pointer was null.");
+
+                if (!ConvertSidToStringSidW(userSidPtr, out stringSidPtr) || stringSidPtr == IntPtr.Zero)
+                    throw new IOException($"ConvertSidToStringSidW failed with Win32 error {Marshal.GetLastWin32Error()}.");
+
+                var sid = Marshal.PtrToStringUni(stringSidPtr);
+                if (string.IsNullOrWhiteSpace(sid))
+                    throw new IOException("Resolved Windows user SID string was empty.");
+                return sid;
+            }
+            finally
+            {
+                if (stringSidPtr != IntPtr.Zero) LocalFree(stringSidPtr);
+                if (tokenInfoBuffer != IntPtr.Zero) Marshal.FreeHGlobal(tokenInfoBuffer);
+                if (tokenHandle != IntPtr.Zero) CloseHandle(tokenHandle);
+            }
+        }
+
+        private static void ApplyWindowsPrivateAcl(string path, bool isDirectory)
+        {
+            var userSid = GetCurrentWindowsUserSid();
+            var sddl = isDirectory
+                ? $"D:P(A;OICI;FA;;;{userSid})"
+                : $"D:P(A;;FA;;;{userSid})";
+
+            IntPtr sdPtr = IntPtr.Zero;
+            try
+            {
+                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, WinSddlRevision1, out sdPtr, IntPtr.Zero) || sdPtr == IntPtr.Zero)
+                    throw new IOException($"ConvertStringSecurityDescriptorToSecurityDescriptorW failed with Win32 error {Marshal.GetLastWin32Error()}.");
+
+                if (!GetSecurityDescriptorDacl(sdPtr, out var daclPresent, out var daclPtr, out _) || !daclPresent || daclPtr == IntPtr.Zero)
+                    throw new IOException($"GetSecurityDescriptorDacl failed with Win32 error {Marshal.GetLastWin32Error()}.");
+
+                var status = SetNamedSecurityInfoW(
+                    path,
+                    WinSeFileObject,
+                    WinDaclSecurityInformation | WinProtectedDaclSecurityInformation,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    daclPtr,
+                    IntPtr.Zero);
+                if (status != 0)
+                    throw new IOException($"SetNamedSecurityInfoW failed with Win32 error {status} for {path}.");
+            }
+            finally
+            {
+                if (sdPtr != IntPtr.Zero) LocalFree(sdPtr);
+            }
+        }
+
+        private static void EnsurePrivateDirectory(string directoryPath)
+        {
+            if (string.IsNullOrWhiteSpace(directoryPath))
+                throw new InvalidOperationException("Instances directory path is empty.");
+
+            var parentDir = Path.GetDirectoryName(directoryPath);
+            if (!string.IsNullOrWhiteSpace(parentDir) && !Directory.Exists(parentDir))
+                Directory.CreateDirectory(parentDir);
+
+            AssertNotReparsePoint(directoryPath, "directory");
+
+            if (IsPosixPlatform())
+            {
+                var utf8Path = ToNullTerminatedUtf8(directoryPath);
+                if (!Directory.Exists(directoryPath))
+                {
+                    if (PosixMkdir(utf8Path, PosixDirMode0700) != 0)
+                    {
+                        var errno = Marshal.GetLastWin32Error();
+                        if (errno != PosixEexist && !Directory.Exists(directoryPath))
+                            throw new IOException($"Failed to create private instances directory ({directoryPath}), errno={errno}.");
+                    }
+                }
+                AssertNotReparsePoint(directoryPath, "directory");
+                if (PosixChmod(utf8Path, PosixDirMode0700) != 0)
+                    throw new IOException($"Failed to enforce 0700 permissions on instances directory ({directoryPath}), errno={Marshal.GetLastWin32Error()}.");
+                return;
+            }
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                Directory.CreateDirectory(directoryPath);
+                AssertNotReparsePoint(directoryPath, "directory");
+                ApplyWindowsPrivateAcl(directoryPath, isDirectory: true);
+                return;
+            }
+
+            throw new PlatformNotSupportedException("Cannot enforce user-private permissions for Unity RPC instance directory on this platform.");
+        }
+
+        private static void EnforcePrivateFilePermissions(string filePath)
+        {
+            AssertNotReparsePoint(filePath, "file");
+
+            if (IsPosixPlatform())
+            {
+                var utf8Path = ToNullTerminatedUtf8(filePath);
+                if (PosixChmod(utf8Path, PosixFileMode0600) != 0)
+                    throw new IOException($"Failed to enforce 0600 permissions on instance file ({filePath}), errno={Marshal.GetLastWin32Error()}.");
+                return;
+            }
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                ApplyWindowsPrivateAcl(filePath, isDirectory: false);
+                return;
+            }
+
+            throw new PlatformNotSupportedException("Cannot enforce user-private permissions for Unity RPC instance file on this platform.");
+        }
+
         private static void WriteInstanceFile(PieUnityInstance instance)
         {
             if (!IsValidIdentity(instance))
                 throw new InvalidOperationException("Cannot register a Unity instance without a valid identity.");
 
-            Directory.CreateDirectory(PieUnityCapabilitiesConstants.InstancesDirectory);
+            EnsurePrivateDirectory(PieUnityCapabilitiesConstants.InstancesDirectory);
             var targetPath = BuildInstanceFilePath(instance);
+            AssertNotReparsePoint(targetPath, "file");
             var json = JsonUtility.ToJson(instance, true);
             var tempPath = targetPath + "." + System.Diagnostics.Process.GetCurrentProcess().Id + "." + Guid.NewGuid().ToString("N") + ".tmp";
 
@@ -234,22 +462,68 @@ namespace Pie
             {
                 try
                 {
-                    using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.Read))
-                    using (var writer = new StreamWriter(stream, new UTF8Encoding(true)))
+                    using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     {
-                        writer.Write(json);
-                        writer.Flush();
-                        stream.Flush(true);
+                        // Lock down permissions BEFORE writing the bearer token payload.
+                        EnforcePrivateFilePermissions(tempPath);
+                        using (var writer = new StreamWriter(stream, new UTF8Encoding(true)))
+                        {
+                            writer.Write(json);
+                            writer.Flush();
+                            stream.Flush(true);
+                        }
                     }
 
-                    if (File.Exists(targetPath))
+                    AssertNotReparsePoint(targetPath, "file");
+                    if (IsPosixPlatform())
+                    {
+                        if (PosixRename(ToNullTerminatedUtf8(tempPath), ToNullTerminatedUtf8(targetPath)) != 0)
+                            throw new IOException($"POSIX atomic rename failed for {targetPath}, errno={Marshal.GetLastWin32Error()}.");
+                    }
+                    else if (File.Exists(targetPath))
+                    {
                         File.Replace(tempPath, targetPath, null, true);
+                    }
                     else
+                    {
                         File.Move(tempPath, targetPath);
+                    }
+
+                    try
+                    {
+                        EnforcePrivateFilePermissions(targetPath);
+                    }
+                    catch
+                    {
+                        // Fail closed: never leave an instance bearer token file with unverified permissions.
+                        try
+                        {
+                            if (File.Exists(targetPath))
+                                File.Delete(targetPath);
+                        }
+                        catch
+                        {
+                            // Best-effort cleanup on fail-closed path.
+                        }
+                        throw;
+                    }
 
                     if (File.Exists(tempPath))
                         File.Delete(tempPath);
                     return;
+                }
+                catch (PlatformNotSupportedException)
+                {
+                    try
+                    {
+                        if (File.Exists(tempPath))
+                            File.Delete(tempPath);
+                    }
+                    catch
+                    {
+                        // Ignore temp cleanup failures.
+                    }
+                    throw;
                 }
                 catch (Exception ex)
                 {

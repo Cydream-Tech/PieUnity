@@ -20,8 +20,14 @@ namespace Pie
         private static volatile bool _domainReloadPending;
         private const int ScriptRunPollIntervalMs = 25;
         private const int ScriptRunMainThreadTimeoutMs = 5000;
-        private const int HealthMainThreadTimeoutMs = 750;
         private const int ShutdownWaitMs = 750;
+        private const int MaxConcurrentConnections = 32;
+        private const int MaxRequestBodyReadTimeoutMs = 5000;
+        private const long HealthSnapshotRefreshIntervalMs = 250;
+        private const long MainThreadStaleThresholdMs = 1500;
+        private static int _activeConnections;
+        private static volatile string _cachedHealthJson;
+        private static long _lastHealthSnapshotUnixMs;
 
         [Serializable]
         private class ScriptRunStatusPayload
@@ -75,6 +81,9 @@ namespace Pie
 
                     _cts = new CancellationTokenSource();
                     _listener = StartListener();
+                    _cachedHealthJson = null;
+                    Volatile.Write(ref _lastHealthSnapshotUnixMs, 0);
+                    PieDevRpcDispatcher.RegisterTickHook(RefreshCachedHealthSnapshotOnMainThread);
                     _loopTask = Task.Run(() => AcceptLoop(_cts.Token));
                     _domainReloadPending = false;
                     PieDiagnostics.Info($"[PieDevRpcServer] Listening on http://localhost:{Port}/");
@@ -114,6 +123,7 @@ namespace Pie
                 }
                 try { _cts?.Cancel(); } catch { }
                 try { _listener?.Close(); } catch { }
+                PieDevRpcDispatcher.RegisterTickHook(null);
 
                 _listener = null;
                 _cts = null;
@@ -138,6 +148,44 @@ namespace Pie
             }
         }
 
+        internal static void RefreshCachedHealthSnapshotOnMainThread()
+        {
+            if (_domainReloadPending)
+                return;
+
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var last = Volatile.Read(ref _lastHealthSnapshotUnixMs);
+            if (_cachedHealthJson != null && now - last < HealthSnapshotRefreshIntervalMs)
+                return;
+
+            try
+            {
+                _cachedHealthJson = BuildHealthJson(true);
+                Volatile.Write(ref _lastHealthSnapshotUnixMs, now);
+            }
+            catch
+            {
+                // Keep previous snapshot or allow stale fallback on next probe.
+            }
+        }
+
+        private static string GetCachedHealthJson()
+        {
+            if (_domainReloadPending)
+                return BuildHealthJson(false, "Unity domain reload in progress.");
+
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var lastTick = PieDevRpcDispatcher.LastTickTimestampUtcMs;
+            var cached = _cachedHealthJson;
+            if (!string.IsNullOrEmpty(cached) && lastTick > 0 && (now - lastTick) <= MainThreadStaleThresholdMs)
+                return cached;
+
+            var reason = lastTick <= 0
+                ? "Unity main thread health snapshot is not yet initialized."
+                : $"Unity main thread has not ticked for {now - lastTick}ms.";
+            return BuildHealthJson(false, reason);
+        }
+
         private static async Task AcceptLoop(CancellationToken token)
         {
             while (!token.IsCancellationRequested)
@@ -154,11 +202,35 @@ namespace Pie
                     break;
                 }
 
-                _ = Task.Run(() => HandleContext(context), token);
+                if (Interlocked.Increment(ref _activeConnections) > MaxConcurrentConnections)
+                {
+                    Interlocked.Decrement(ref _activeConnections);
+                    try
+                    {
+                        WriteJson(context.Response, 503, "{\"ok\":false,\"errorCode\":\"RPC_BUSY\",\"error\":\"Too many concurrent RPC connections.\"}");
+                    }
+                    catch
+                    {
+                        // Ignore response write errors while shedding excess load.
+                    }
+                    continue;
+                }
+
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        HandleContext(context, token);
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref _activeConnections);
+                    }
+                }, token);
             }
         }
 
-        private static void HandleContext(HttpListenerContext context)
+        private static void HandleContext(HttpListenerContext context, CancellationToken serverToken)
         {
             try
             {
@@ -172,19 +244,10 @@ namespace Pie
                 var path = request.Url.AbsolutePath ?? "/";
                 if (string.Equals(path, "/health", StringComparison.Ordinal))
                 {
-                    string healthJson;
-                    try
-                    {
-                        // Keep health as a bounded readiness probe. Do not call into PuerTS/JS
-                        // or agent/session code here; doing so during reload can enter V8 while
-                        // Unity is unloading the AppDomain and recreate the resume hang/crash.
-                        healthJson = PieDevRpcDispatcher.InvokeSync(() => BuildHealthJson(true), HealthMainThreadTimeoutMs);
-                    }
-                    catch (Exception ex)
-                    {
-                        healthJson = BuildHealthJson(false, ex.Message);
-                    }
-                    WriteJson(context.Response, 200, healthJson);
+                    // Serve /health from the cached main-thread snapshot without
+                    // enqueuing main-thread dispatcher work, so unauthenticated
+                    // health probes cannot starve or flood the Unity main thread.
+                    WriteJson(context.Response, 200, GetCachedHealthJson());
                     return;
                 }
 
@@ -225,7 +288,7 @@ namespace Pie
                         WriteJson(context.Response, 405, "{\"ok\":false,\"errorCode\":\"METHOD_NOT_ALLOWED\",\"error\":\"POST is required for /tool endpoints.\"}");
                         return;
                     }
-                    if (!TryReadJsonObjectBody(request, out var toolBody, out var toolBodyStatus, out var toolBodyCode, out var toolBodyError))
+                    if (!TryReadJsonObjectBody(request, serverToken, out var toolBody, out var toolBodyStatus, out var toolBodyCode, out var toolBodyError))
                     {
                         WriteJson(context.Response, toolBodyStatus, $"{{\"ok\":false,\"errorCode\":\"{toolBodyCode}\",\"error\":\"{EscapeJson(toolBodyError)}\"}}");
                         return;
@@ -252,7 +315,7 @@ namespace Pie
                     return;
                 }
 
-                if (!TryReadJsonObjectBody(request, out var body, out var bodyStatus, out var bodyCode, out var bodyError))
+                if (!TryReadJsonObjectBody(request, serverToken, out var body, out var bodyStatus, out var bodyCode, out var bodyError))
                 {
                     WriteJson(context.Response, bodyStatus, $"{{\"ok\":false,\"errorCode\":\"{bodyCode}\",\"error\":\"{EscapeJson(bodyError)}\"}}");
                     return;
@@ -268,6 +331,11 @@ namespace Pie
                 else
                     PieDiagnostics.Warning("[PieDevRpcServer] Request thread was aborted.");
                 throw;
+            }
+            catch (InvalidOperationException ex) when (ex.Message != null && ex.Message.StartsWith("RPC_QUEUE_FULL", StringComparison.Ordinal))
+            {
+                PieDiagnostics.Warning($"[PieDevRpcServer] {ex.Message}");
+                WriteJson(context.Response, 503, $"{{\"ok\":false,\"errorCode\":\"RPC_QUEUE_FULL\",\"error\":\"{EscapeJson(ex.Message)}\"}}");
             }
             catch (Exception ex)
             {
@@ -418,6 +486,7 @@ namespace Pie
 
         private static bool TryReadJsonObjectBody(
             HttpListenerRequest request,
+            CancellationToken serverToken,
             out string body,
             out int statusCode,
             out string errorCode,
@@ -437,9 +506,52 @@ namespace Pie
 
             using var buffer = new MemoryStream();
             var chunk = new byte[8192];
-            int read;
-            while ((read = request.InputStream.Read(chunk, 0, chunk.Length)) > 0)
+            var deadline = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
             {
+                var remainingMs = MaxRequestBodyReadTimeoutMs - (int)deadline.ElapsedMilliseconds;
+                if (remainingMs <= 0)
+                {
+                    statusCode = 408;
+                    errorCode = "REQUEST_TIMEOUT";
+                    error = $"Timed out reading request body after {MaxRequestBodyReadTimeoutMs}ms.";
+                    return false;
+                }
+
+                int read;
+                try
+                {
+                    var readTask = request.InputStream.ReadAsync(chunk, 0, chunk.Length, serverToken);
+                    var delayTask = Task.Delay(remainingMs, serverToken);
+                    var completed = Task.WhenAny(readTask, delayTask).GetAwaiter().GetResult();
+                    if (completed != readTask)
+                    {
+                        try { request.InputStream.Close(); } catch { }
+                        if (serverToken.IsCancellationRequested)
+                        {
+                            statusCode = 503;
+                            errorCode = "SERVER_STOPPING";
+                            error = "Dev RPC server is stopping.";
+                            return false;
+                        }
+                        statusCode = 408;
+                        errorCode = "REQUEST_TIMEOUT";
+                        error = $"Timed out reading request body after {MaxRequestBodyReadTimeoutMs}ms.";
+                        return false;
+                    }
+                    read = readTask.GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException)
+                {
+                    statusCode = 503;
+                    errorCode = "SERVER_STOPPING";
+                    error = "Dev RPC server is stopping.";
+                    return false;
+                }
+
+                if (read <= 0)
+                    break;
+
                 if (buffer.Length + read > MaxRequestBodyBytes)
                 {
                     statusCode = 413;
