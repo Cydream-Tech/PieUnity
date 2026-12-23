@@ -176,13 +176,24 @@ namespace Pie
 
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var lastTick = PieDevRpcDispatcher.LastTickTimestampUtcMs;
+            var lastSnapshot = Volatile.Read(ref _lastHealthSnapshotUnixMs);
             var cached = _cachedHealthJson;
-            if (!string.IsNullOrEmpty(cached) && lastTick > 0 && (now - lastTick) <= MainThreadStaleThresholdMs)
+            if (!string.IsNullOrEmpty(cached)
+                && lastTick > 0
+                && lastSnapshot > 0
+                && (now - lastTick) <= MainThreadStaleThresholdMs
+                && (now - lastSnapshot) <= MainThreadStaleThresholdMs)
+            {
                 return cached;
+            }
 
-            var reason = lastTick <= 0
-                ? "Unity main thread health snapshot is not yet initialized."
-                : $"Unity main thread has not ticked for {now - lastTick}ms.";
+            string reason;
+            if (lastTick <= 0 || lastSnapshot <= 0)
+                reason = "Unity main thread health snapshot is not yet initialized.";
+            else if ((now - lastTick) > MainThreadStaleThresholdMs)
+                reason = $"Unity main thread has not ticked for {now - lastTick}ms.";
+            else
+                reason = $"Unity main thread health snapshot refresh has been failing for {now - lastSnapshot}ms.";
             return BuildHealthJson(false, reason);
         }
 
@@ -216,17 +227,35 @@ namespace Pie
                     continue;
                 }
 
-                _ = Task.Run(() =>
+                try
                 {
+                    // Do not pass `token` to Task.Run itself: pre-start cancellation
+                    // would skip the delegate and its `finally` block, leaking a
+                    // connection slot in `_activeConnections`.
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            HandleContext(context, token);
+                        }
+                        finally
+                        {
+                            Interlocked.Decrement(ref _activeConnections);
+                        }
+                    });
+                }
+                catch
+                {
+                    Interlocked.Decrement(ref _activeConnections);
                     try
                     {
-                        HandleContext(context, token);
+                        context.Response.Abort();
                     }
-                    finally
+                    catch
                     {
-                        Interlocked.Decrement(ref _activeConnections);
+                        // Ignore abort errors after failed task scheduling.
                     }
-                }, token);
+                }
             }
         }
 

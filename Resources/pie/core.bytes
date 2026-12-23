@@ -6470,9 +6470,20 @@ var _PieAgent = (() => {
               try {
                 while (true) {
                   while (queueHead < lineQueue.length) {
-                    const line = lineQueue[queueHead];
+                    const line = lineQueue[queueHead] ?? "";
                     const dequeuedBytes = lineByteLengths[queueHead] ?? 0;
+                    lineQueue[queueHead] = void 0;
+                    lineByteLengths[queueHead] = 0;
                     queueHead++;
+                    if (queueHead === lineQueue.length) {
+                      lineQueue.length = 0;
+                      lineByteLengths.length = 0;
+                      queueHead = 0;
+                    } else if (queueHead >= 64 && queueHead * 2 >= lineQueue.length) {
+                      lineQueue.splice(0, queueHead);
+                      lineByteLengths.splice(0, queueHead);
+                      queueHead = 0;
+                    }
                     queuedBytes = Math.max(0, queuedBytes - dequeuedBytes);
                     if (paused && !done && !res.destroyed && queuedBytes <= pauseLowWaterBytes) {
                       paused = false;
@@ -6480,11 +6491,6 @@ var _PieAgent = (() => {
                     }
                     lineCount++;
                     yield line;
-                  }
-                  if (queueHead > 1e3) {
-                    lineQueue.splice(0, queueHead);
-                    lineByteLengths.splice(0, queueHead);
-                    queueHead = 0;
                   }
                   if (done) {
                     if (error) {
@@ -6753,21 +6759,85 @@ var _PieAgent = (() => {
     });
     return { allowed: false, symlinkEscape: lexicallyAllowed };
   }
-  function readFileNoFollowSync(fs, targetPath, encoding) {
+  function statIdEqual(a, b) {
+    return typeof a === "bigint" && typeof b === "bigint" ? a === b : Number(a) === Number(b);
+  }
+  function lstatBigIntSafe(fs, targetPath) {
+    try {
+      return fs.lstatSync(targetPath, { bigint: true });
+    } catch (err) {
+      const code = err?.code;
+      if (code) throw err;
+      return fs.lstatSync(targetPath);
+    }
+  }
+  function fstatBigIntSafe(fs, fd) {
+    try {
+      return fs.fstatSync(fd, { bigint: true });
+    } catch (err) {
+      const code = err?.code;
+      if (code) throw err;
+      return fs.fstatSync(fd);
+    }
+  }
+  function captureVerifiedParentIdentitySync(fs, pathMod, canonicalTarget, allowedRoots) {
+    const dir = pathMod.dirname(canonicalTarget);
+    const stat = lstatBigIntSafe(fs, dir);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`Access denied: parent directory is not a regular directory: ${dir}`);
+    }
+    if (allowedRoots && allowedRoots.length > 0) {
+      const check = resolveValidatedNodePath(fs, pathMod, dir, allowedRoots);
+      if (!check.allowed || !check.canonicalPath || normalizeGatewayPath(check.canonicalPath) !== normalizeGatewayPath(dir)) {
+        throw new Error(`Access denied: parent directory escapes sandbox: ${dir}`);
+      }
+    }
+    return { dir, dev: stat.dev, ino: stat.ino };
+  }
+  function assertParentIdentityUnchangedSync(fs, pathMod, expected, allowedRoots) {
+    const current2 = lstatBigIntSafe(fs, expected.dir);
+    if (current2.isSymbolicLink() || !current2.isDirectory() || !statIdEqual(current2.dev, expected.dev) || !statIdEqual(current2.ino, expected.ino)) {
+      throw new Error(`Access denied: parent directory changed concurrently during filesystem operation: ${expected.dir}`);
+    }
+    if (allowedRoots && allowedRoots.length > 0) {
+      const check = resolveValidatedNodePath(fs, pathMod, expected.dir, allowedRoots);
+      if (!check.allowed || !check.canonicalPath || normalizeGatewayPath(check.canonicalPath) !== normalizeGatewayPath(expected.dir)) {
+        throw new Error(`Access denied: parent directory escaped sandbox concurrently: ${expected.dir}`);
+      }
+    }
+  }
+  function readFileNoFollowSync(fs, targetPath, encoding, pathMod, allowedRoots) {
+    const parentId = pathMod ? captureVerifiedParentIdentitySync(fs, pathMod, targetPath, allowedRoots) : null;
     const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
     const fd = fs.openSync(targetPath, flags);
     try {
+      const fdStat = fstatBigIntSafe(fs, fd);
+      if (parentId && pathMod) {
+        assertParentIdentityUnchangedSync(fs, pathMod, parentId, allowedRoots);
+        const pathStat = lstatBigIntSafe(fs, targetPath);
+        if (pathStat.isSymbolicLink() || !statIdEqual(pathStat.dev, fdStat.dev) || !statIdEqual(pathStat.ino, fdStat.ino)) {
+          throw new Error(`Access denied: file identity changed concurrently during read: ${targetPath}`);
+        }
+      }
       return fs.readFileSync(fd, encoding);
     } finally {
       fs.closeSync(fd);
     }
   }
-  function readFileHeadNoFollowSync(fs, targetPath, maxBytes, encoding) {
+  function readFileHeadNoFollowSync(fs, targetPath, maxBytes, encoding, pathMod, allowedRoots) {
+    const parentId = pathMod ? captureVerifiedParentIdentitySync(fs, pathMod, targetPath, allowedRoots) : null;
     const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
     const fd = fs.openSync(targetPath, flags);
     try {
-      const stat = fs.fstatSync(fd);
-      const size = Math.min(maxBytes, Math.max(0, stat.size));
+      const stat = fstatBigIntSafe(fs, fd);
+      if (parentId && pathMod) {
+        assertParentIdentityUnchangedSync(fs, pathMod, parentId, allowedRoots);
+        const pathStat = lstatBigIntSafe(fs, targetPath);
+        if (pathStat.isSymbolicLink() || !statIdEqual(pathStat.dev, stat.dev) || !statIdEqual(pathStat.ino, stat.ino)) {
+          throw new Error(`Access denied: file identity changed concurrently during read: ${targetPath}`);
+        }
+      }
+      const size = Math.min(maxBytes, Math.max(0, Number(stat.size)));
       if (size === 0) return "";
       const buffer = Buffer.alloc(size);
       const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, 0);
@@ -6776,7 +6846,8 @@ var _PieAgent = (() => {
       fs.closeSync(fd);
     }
   }
-  function writeFileAtomicNoFollowSync(fs, pathMod, canonicalPath, content, encoding) {
+  function writeFileAtomicNoFollowSync(fs, pathMod, canonicalPath, content, encoding, allowedRoots) {
+    const parentId = captureVerifiedParentIdentitySync(fs, pathMod, canonicalPath, allowedRoots);
     let existingMode;
     try {
       const stat = fs.lstatSync(canonicalPath);
@@ -6787,6 +6858,7 @@ var _PieAgent = (() => {
         const flags = fs.constants.O_WRONLY | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0);
         const fd2 = fs.openSync(canonicalPath, flags);
         try {
+          assertParentIdentityUnchangedSync(fs, pathMod, parentId, allowedRoots);
           fs.writeFileSync(fd2, content, encoding);
         } finally {
           fs.closeSync(fd2);
@@ -6811,6 +6883,8 @@ var _PieAgent = (() => {
     const fd = fs.openSync(tmpPath, openFlags, existingMode ?? 438);
     let closed = false;
     try {
+      const tmpStat = fstatBigIntSafe(fs, fd);
+      assertParentIdentityUnchangedSync(fs, pathMod, parentId, allowedRoots);
       fs.writeFileSync(fd, content, encoding);
       if (existingMode !== void 0) {
         try {
@@ -6824,6 +6898,19 @@ var _PieAgent = (() => {
       }
       fs.closeSync(fd);
       closed = true;
+      assertParentIdentityUnchangedSync(fs, pathMod, parentId, allowedRoots);
+      const tmpLstat = lstatBigIntSafe(fs, tmpPath);
+      if (tmpLstat.isSymbolicLink() || !statIdEqual(tmpLstat.dev, tmpStat.dev) || !statIdEqual(tmpLstat.ino, tmpStat.ino)) {
+        throw new Error(`Access denied: temporary write target changed concurrently: ${tmpPath}`);
+      }
+      try {
+        if (fs.lstatSync(canonicalPath).isSymbolicLink()) {
+          throw new Error(`Access denied: target became a symbolic link before rename: ${canonicalPath}`);
+        }
+      } catch (e) {
+        const code = e?.code;
+        if (code !== "ENOENT") throw e;
+      }
       fs.renameSync(tmpPath, canonicalPath);
     } catch (error) {
       if (!closed) {
@@ -6838,6 +6925,161 @@ var _PieAgent = (() => {
       }
       throw error;
     }
+  }
+  function mkdirSafeNoFollowSync(fs, pathMod, canonicalTarget, allowedRoots, recursive) {
+    if (!recursive) {
+      try {
+        const st = fs.lstatSync(canonicalTarget);
+        if (st.isSymbolicLink()) {
+          throw new Error(`Access denied: mkdir target is a symbolic link: ${canonicalTarget}`);
+        }
+        if (!st.isDirectory()) {
+          throw new Error(`Cannot create directory over non-directory path: ${canonicalTarget}`);
+        }
+        return;
+      } catch (err) {
+        const code = err?.code;
+        if (code !== "ENOENT") throw err;
+      }
+      const parentId = captureVerifiedParentIdentitySync(fs, pathMod, canonicalTarget, allowedRoots);
+      assertParentIdentityUnchangedSync(fs, pathMod, parentId, allowedRoots);
+      fs.mkdirSync(canonicalTarget, { recursive: false });
+      return;
+    }
+    const missingSegments = [];
+    let cursor = canonicalTarget;
+    while (true) {
+      try {
+        const st = fs.lstatSync(cursor);
+        if (st.isSymbolicLink()) {
+          throw new Error(`Access denied: directory ancestor is a symbolic link: ${cursor}`);
+        }
+        if (!st.isDirectory()) {
+          throw new Error(`Cannot create directory under non-directory path: ${cursor}`);
+        }
+        break;
+      } catch (err) {
+        const code = err?.code;
+        if (code !== "ENOENT") throw err;
+        const parent = pathMod.dirname(cursor);
+        if (parent === cursor) break;
+        missingSegments.unshift(pathMod.basename(cursor));
+        cursor = parent;
+      }
+    }
+    let current2 = cursor;
+    for (const seg of missingSegments) {
+      const parentStat = fs.lstatSync(current2);
+      if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+        throw new Error(`Access denied: ancestor changed into non-directory/symlink: ${current2}`);
+      }
+      const nextPath = pathMod.join(current2, seg);
+      const check = resolveValidatedNodePath(fs, pathMod, nextPath, allowedRoots);
+      if (!check.allowed) {
+        throw new Error(`Access denied: mkdir escapes sandbox: ${nextPath}`);
+      }
+      try {
+        fs.mkdirSync(nextPath, { recursive: false });
+      } catch (err) {
+        const code = err?.code;
+        if (code !== "EEXIST") throw err;
+        const existing = fs.lstatSync(nextPath);
+        if (existing.isSymbolicLink() || !existing.isDirectory()) {
+          throw new Error(`Access denied: concurrent symlink/file created at mkdir target: ${nextPath}`);
+        }
+      }
+      current2 = nextPath;
+    }
+  }
+  function copyFileNoFollowSync(fs, pathMod, canonicalSource, canonicalDest, allowedRoots) {
+    const srcParent = captureVerifiedParentIdentitySync(fs, pathMod, canonicalSource, allowedRoots);
+    const dstParent = captureVerifiedParentIdentitySync(fs, pathMod, canonicalDest, allowedRoots);
+    const srcFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const srcFd = fs.openSync(canonicalSource, srcFlags);
+    let data2;
+    let srcMode;
+    try {
+      const srcStat = fstatBigIntSafe(fs, srcFd);
+      if (!srcStat.isFile()) {
+        throw new Error(`Access denied: copy source is not a regular file: ${canonicalSource}`);
+      }
+      assertParentIdentityUnchangedSync(fs, pathMod, srcParent, allowedRoots);
+      const srcLstat = lstatBigIntSafe(fs, canonicalSource);
+      if (srcLstat.isSymbolicLink() || !statIdEqual(srcLstat.dev, srcStat.dev) || !statIdEqual(srcLstat.ino, srcStat.ino)) {
+        throw new Error(`Access denied: source file changed concurrently during copy: ${canonicalSource}`);
+      }
+      srcMode = Number(srcStat.mode) & 511;
+      data2 = fs.readFileSync(srcFd);
+    } finally {
+      fs.closeSync(srcFd);
+    }
+    const dstDir = pathMod.dirname(canonicalDest);
+    const dstBase = pathMod.basename(canonicalDest);
+    atomicTempCounter += 1;
+    const tmpPath = pathMod.join(
+      dstDir,
+      `.${dstBase}.pie-cp-${process.pid}-${Date.now()}-${atomicTempCounter}-${Math.random().toString(36).slice(2)}.tmp`
+    );
+    const dstFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+    const dstFd = fs.openSync(tmpPath, dstFlags, srcMode || 438);
+    let closed = false;
+    try {
+      const tmpStat = fstatBigIntSafe(fs, dstFd);
+      assertParentIdentityUnchangedSync(fs, pathMod, dstParent, allowedRoots);
+      fs.writeFileSync(dstFd, data2);
+      if (srcMode !== 0) {
+        try {
+          fs.fchmodSync(dstFd, srcMode);
+        } catch {
+        }
+      }
+      fs.closeSync(dstFd);
+      closed = true;
+      assertParentIdentityUnchangedSync(fs, pathMod, dstParent, allowedRoots);
+      const tmpLstat = lstatBigIntSafe(fs, tmpPath);
+      if (tmpLstat.isSymbolicLink() || !statIdEqual(tmpLstat.dev, tmpStat.dev) || !statIdEqual(tmpLstat.ino, tmpStat.ino)) {
+        throw new Error(`Access denied: copy temp file changed concurrently: ${tmpPath}`);
+      }
+      try {
+        if (fs.lstatSync(canonicalDest).isSymbolicLink()) {
+          throw new Error(`Access denied: copy destination became a symbolic link: ${canonicalDest}`);
+        }
+      } catch (e) {
+        const code = e?.code;
+        if (code !== "ENOENT") throw e;
+      }
+      fs.renameSync(tmpPath, canonicalDest);
+    } catch (error) {
+      if (!closed) {
+        try {
+          fs.closeSync(dstFd);
+        } catch {
+        }
+      }
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+      }
+      throw error;
+    }
+  }
+  function renameNoFollowSync(fs, pathMod, canonicalSource, canonicalDest, allowedRoots) {
+    const srcParent = captureVerifiedParentIdentitySync(fs, pathMod, canonicalSource, allowedRoots);
+    const dstParent = captureVerifiedParentIdentitySync(fs, pathMod, canonicalDest, allowedRoots);
+    if (fs.lstatSync(canonicalSource).isSymbolicLink()) {
+      throw new Error(`Access denied: rename source is a symbolic link: ${canonicalSource}`);
+    }
+    try {
+      if (fs.lstatSync(canonicalDest).isSymbolicLink()) {
+        throw new Error(`Access denied: rename destination is a symbolic link: ${canonicalDest}`);
+      }
+    } catch (err) {
+      const code = err?.code;
+      if (code !== "ENOENT") throw err;
+    }
+    assertParentIdentityUnchangedSync(fs, pathMod, srcParent, allowedRoots);
+    assertParentIdentityUnchangedSync(fs, pathMod, dstParent, allowedRoots);
+    fs.renameSync(canonicalSource, canonicalDest);
   }
 
   // ../../packages/platform/src/gateway.ts
@@ -6855,18 +7097,29 @@ var _PieAgent = (() => {
       this.allowWrites = options.allowWrites !== false;
     }
     /**
+     * Find the most specific configured allowed root lexically containing `path`.
+     */
+    findMatchingAllowedRootLexically(path3) {
+      const normalized = normalizeGatewayPath(path3);
+      let bestMatch = null;
+      let bestLen = -1;
+      for (const root of this.allowedRoots) {
+        const normalizedRoot = normalizeGatewayPath(root);
+        if (normalized === normalizedRoot || normalized.startsWith(withTrailingSlash(normalizedRoot))) {
+          if (normalizedRoot.length > bestLen) {
+            bestMatch = root;
+            bestLen = normalizedRoot.length;
+          }
+        }
+      }
+      return bestMatch;
+    }
+    /**
      * Check if a path is within allowed roots (lexical fallback for hosts
      * lacking Node.js `realpathSync`, such as Unity/PuerTS).
      */
     isPathAllowedLexically(path3) {
-      const normalized = normalizeGatewayPath(path3);
-      for (const root of this.allowedRoots) {
-        const normalizedRoot = normalizeGatewayPath(root);
-        if (normalized === normalizedRoot || normalized.startsWith(withTrailingSlash(normalizedRoot))) {
-          return true;
-        }
-      }
-      return false;
+      return this.findMatchingAllowedRootLexically(path3) !== null;
     }
     /**
      * Detect actual path traversal segments without rejecting normal file names like a..b.txt
@@ -6906,8 +7159,14 @@ var _PieAgent = (() => {
           }
         }
       }
-      if (!this.isPathAllowedLexically(path3)) {
+      const matchedRoot = this.findMatchingAllowedRootLexically(path3);
+      if (!matchedRoot) {
         throw new Error(`Access denied: ${operation} not allowed on ${path3}`);
+      }
+      if (detectPlatform() === "puerts" && typeof CS !== "undefined" && containsPuertsReparsePoint(path3, matchedRoot)) {
+        throw new Error(
+          `Access denied: ${operation} through a reparse point (symlink/junction) is not allowed: ${path3}`
+        );
       }
       return path3;
     }
@@ -6988,7 +7247,8 @@ var _PieAgent = (() => {
         return CS.System.IO.File.ReadAllText(path3);
       }
       const fs = nodeRequire("fs");
-      return readFileNoFollowSync(fs, validatedPath, encoding);
+      const pathMod = nodeRequire("path");
+      return readFileNoFollowSync(fs, validatedPath, encoding, pathMod, this.allowedRoots);
     }
     /**
      * Read at most the first maxBytes of a file.
@@ -7005,7 +7265,8 @@ var _PieAgent = (() => {
         return CS.System.IO.File.ReadAllText(path3).slice(0, byteLimit);
       }
       const fs = nodeRequire("fs");
-      return readFileHeadNoFollowSync(fs, validatedPath, byteLimit, encoding);
+      const pathMod = nodeRequire("path");
+      return readFileHeadNoFollowSync(fs, validatedPath, byteLimit, encoding, pathMod, this.allowedRoots);
     }
     /**
      * Write file content
@@ -7024,7 +7285,7 @@ var _PieAgent = (() => {
       }
       const fs = nodeRequire("fs");
       const pathMod = nodeRequire("path");
-      writeFileAtomicNoFollowSync(fs, pathMod, validatedPath, content, encoding);
+      writeFileAtomicNoFollowSync(fs, pathMod, validatedPath, content, encoding, this.allowedRoots);
     }
     /**
      * Copy a file.
@@ -7033,12 +7294,14 @@ var _PieAgent = (() => {
       if (!this.allowWrites) {
         throw new Error(`Writes not allowed: ${destination}`);
       }
-      this.validatePath(source, "copy");
-      this.validatePath(destination, "copy");
+      const validatedSource = this.validatePath(source, "copy");
+      const validatedDestination = this.validatePath(destination, "copy");
       const platform = detectPlatform();
-      const dir = this.dirname(destination);
+      const dir = this.dirname(validatedDestination);
       if (platform === "puerts" && typeof CS !== "undefined") {
-        if (isPuertsReparsePoint(source) || isPuertsReparsePoint(destination) || containsPuertsReparsePoint(dir) || containsPuertsReparsePoint(this.dirname(source))) {
+        const srcRoot = this.findMatchingAllowedRootLexically(source) ?? void 0;
+        const dstRoot = this.findMatchingAllowedRootLexically(destination) ?? void 0;
+        if (containsPuertsReparsePoint(source, srcRoot) || containsPuertsReparsePoint(destination, dstRoot) || containsPuertsReparsePoint(dir, dstRoot) || containsPuertsReparsePoint(this.dirname(source), srcRoot)) {
           throw new Error(
             `Refusing to copy through a reparse point (symlink/junction): '${source}' -> '${destination}'; resolve the link or copy inside it explicitly`
           );
@@ -7049,7 +7312,8 @@ var _PieAgent = (() => {
       }
       this.mkdir(dir, { recursive: true });
       const fs = nodeRequire("fs");
-      fs.copyFileSync(source, destination);
+      const pathMod = nodeRequire("path");
+      copyFileNoFollowSync(fs, pathMod, validatedSource, validatedDestination, this.allowedRoots);
     }
     /**
      * Rename or move a file.
@@ -7058,12 +7322,14 @@ var _PieAgent = (() => {
       if (!this.allowWrites) {
         throw new Error(`Writes not allowed: ${destination}`);
       }
-      this.validatePath(source, "rename");
-      this.validatePath(destination, "rename");
+      const validatedSource = this.validatePath(source, "rename");
+      const validatedDestination = this.validatePath(destination, "rename");
       const platform = detectPlatform();
-      const dir = this.dirname(destination);
+      const dir = this.dirname(validatedDestination);
       if (platform === "puerts" && typeof CS !== "undefined") {
-        if (isPuertsReparsePoint(source) || isPuertsReparsePoint(destination) || containsPuertsReparsePoint(dir) || containsPuertsReparsePoint(this.dirname(source))) {
+        const srcRoot = this.findMatchingAllowedRootLexically(source) ?? void 0;
+        const dstRoot = this.findMatchingAllowedRootLexically(destination) ?? void 0;
+        if (containsPuertsReparsePoint(source, srcRoot) || containsPuertsReparsePoint(destination, dstRoot) || containsPuertsReparsePoint(dir, dstRoot) || containsPuertsReparsePoint(this.dirname(source), srcRoot)) {
           throw new Error(
             `Refusing to rename through a reparse point (symlink/junction): '${source}' -> '${destination}'; resolve the link or move inside it explicitly`
           );
@@ -7087,7 +7353,8 @@ var _PieAgent = (() => {
       }
       this.mkdir(dir, { recursive: true });
       const fs = nodeRequire("fs");
-      fs.renameSync(source, destination);
+      const pathMod = nodeRequire("path");
+      renameNoFollowSync(fs, pathMod, validatedSource, validatedDestination, this.allowedRoots);
     }
     /**
      * Delete a file
@@ -7147,8 +7414,8 @@ var _PieAgent = (() => {
       if (!this.allowWrites) {
         throw new Error(`Writes not allowed: ${destination}`);
       }
-      this.validatePath(source, "moveDirectory");
-      this.validatePath(destination, "moveDirectory");
+      const validatedSource = this.validatePath(source, "moveDirectory");
+      const validatedDestination = this.validatePath(destination, "moveDirectory");
       const platform = detectPlatform();
       if (platform === "puerts" && typeof CS !== "undefined") {
         if (!CS.System.IO.Directory.Exists(source)) {
@@ -7172,10 +7439,11 @@ var _PieAgent = (() => {
         return;
       }
       const fs = nodeRequire("fs");
-      if (fs.existsSync(destination)) {
+      const pathMod = nodeRequire("path");
+      if (fs.existsSync(validatedDestination)) {
         throw new Error(`Move target already exists: ${destination}`);
       }
-      fs.renameSync(source, destination);
+      renameNoFollowSync(fs, pathMod, validatedSource, validatedDestination, this.allowedRoots);
     }
     /**
      * Create directory
@@ -7184,7 +7452,7 @@ var _PieAgent = (() => {
       if (!this.allowWrites) {
         throw new Error(`Writes not allowed: ${path3}`);
       }
-      this.validatePath(path3, "mkdir");
+      const validatedPath = this.validatePath(path3, "mkdir");
       const platform = detectPlatform();
       const recursive = options?.recursive ?? true;
       if (platform === "puerts" && typeof CS !== "undefined") {
@@ -7194,9 +7462,8 @@ var _PieAgent = (() => {
         return;
       }
       const fs = nodeRequire("fs");
-      if (!fs.existsSync(path3)) {
-        fs.mkdirSync(path3, { recursive });
-      }
+      const pathMod = nodeRequire("path");
+      mkdirSafeNoFollowSync(fs, pathMod, validatedPath, this.allowedRoots, recursive);
     }
     /**
      * List directory contents
@@ -7331,8 +7598,8 @@ var _PieAgent = (() => {
   }
   var warnedMissingPuertsGetAttributes = false;
   function isPuertsReparsePoint(path3) {
-    const file = CS.System.IO.File;
-    if (typeof file.GetAttributes !== "function") {
+    const file = CS?.System?.IO?.File;
+    if (!file || typeof file.GetAttributes !== "function") {
       if (!warnedMissingPuertsGetAttributes) {
         warnedMissingPuertsGetAttributes = true;
         try {
@@ -7354,9 +7621,9 @@ var _PieAgent = (() => {
       return false;
     }
   }
-  function containsPuertsReparsePoint(directory) {
-    const slashed = directory.replace(/\\/g, "/");
-    if (!slashed) return false;
+  function parsePuertsPathParts(rawPath) {
+    const slashed = rawPath.replace(/\\/g, "/");
+    if (!slashed) return { prefix: "", segments: [], bareDrive: false };
     const unc = /^\/\/([^/]+)\/([^/]+)/.exec(slashed);
     let prefix;
     let rest;
@@ -7368,24 +7635,42 @@ var _PieAgent = (() => {
       if (driveRoot) {
         prefix = `${driveRoot[1]}/`;
         rest = slashed.slice(prefix.length);
+      } else if (/^[a-zA-Z]:$/.test(slashed)) {
+        return { prefix: slashed, segments: [], bareDrive: true };
+      } else if (slashed.startsWith("/")) {
+        prefix = "/";
+        rest = slashed.slice(1);
       } else {
-        const bareDrive = /^[a-zA-Z]:$/.test(slashed);
-        if (bareDrive) {
-          return isPuertsReparsePoint(slashed);
-        }
-        if (slashed.startsWith("/")) {
-          prefix = "/";
-          rest = slashed.slice(1);
-        } else {
-          prefix = "";
-          rest = slashed;
-        }
+        prefix = "";
+        rest = slashed;
       }
     }
-    if (prefix && isPuertsReparsePoint(prefix)) return true;
-    let current2 = prefix;
-    for (const part of rest.split("/").filter((segment) => segment.length > 0 && segment !== ".")) {
+    const segments = rest.split("/").filter((segment) => segment.length > 0 && segment !== ".");
+    return { prefix, segments, bareDrive: false };
+  }
+  function containsPuertsReparsePoint(directory, allowedRoot) {
+    if (!directory) return false;
+    const targetParts = parsePuertsPathParts(directory);
+    if (targetParts.bareDrive) {
+      return isPuertsReparsePoint(targetParts.prefix);
+    }
+    let skipCount = 0;
+    if (allowedRoot) {
+      const normTarget = normalizeGatewayPath(directory);
+      const normRoot = normalizeGatewayPath(allowedRoot);
+      if (normTarget === normRoot || normTarget.startsWith(withTrailingSlash(normRoot))) {
+        const rootParts = parsePuertsPathParts(allowedRoot);
+        skipCount = Math.min(rootParts.segments.length, targetParts.segments.length);
+      }
+    }
+    if (targetParts.prefix && isPuertsReparsePoint(targetParts.prefix)) {
+      return true;
+    }
+    let current2 = targetParts.prefix;
+    for (let i2 = 0; i2 < targetParts.segments.length; i2 += 1) {
+      const part = targetParts.segments[i2];
       current2 = current2 ? current2.endsWith("/") ? `${current2}${part}` : `${current2}/${part}` : part;
+      if (i2 < skipCount) continue;
       if (isPuertsReparsePoint(current2)) return true;
     }
     return false;
@@ -19548,19 +19833,19 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
       console.warn(`[AgentLoop] onError hook failed during ${phase}:`, hookError);
     }
   }
-  function endStreamWithError(stream, newMessages, config, signal, error) {
+  function emitLoopErrorEvents(stream, newMessages, config, signal, error) {
     const errorMessage = createLoopErrorMessage(error, config, signal);
     newMessages.push(errorMessage);
     stream.push({ type: "message_start", message: errorMessage });
     stream.push({ type: "message_end", message: errorMessage });
     stream.push({ type: "turn_end", message: errorMessage, toolResults: [] });
     stream.push({ type: "agent_end", messages: newMessages });
-    stream.end(newMessages);
   }
   function agentLoop(prompts, context, config, signal, streamFn) {
     const stream = createAgentStream();
     (async () => {
       const newMessages = [...prompts];
+      let afterAgentEndRan = false;
       try {
         try {
           await config.hooks?.beforeAgentStart?.();
@@ -19577,13 +19862,19 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
           stream.push({ type: "message_start", message: prompt });
           stream.push({ type: "message_end", message: prompt });
         }
+        let runLoopError;
+        let hasRunLoopError = false;
         try {
           await runLoop(currentContext, newMessages, config, signal, stream, streamFn);
         } catch (error) {
+          hasRunLoopError = true;
+          runLoopError = error;
           await notifyOnError(config, error, "runLoop");
-          endStreamWithError(stream, newMessages, config, signal, error);
-          return;
         }
+        if (hasRunLoopError) {
+          emitLoopErrorEvents(stream, newMessages, config, signal, runLoopError);
+        }
+        afterAgentEndRan = true;
         try {
           await config.hooks?.afterAgentEnd?.(newMessages);
         } catch (e) {
@@ -19593,7 +19884,16 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
         }
       } catch (error) {
         await notifyOnError(config, error, "agentLoop");
-        endStreamWithError(stream, newMessages, config, signal, error);
+        emitLoopErrorEvents(stream, newMessages, config, signal, error);
+        try {
+          if (!afterAgentEndRan) {
+            await config.hooks?.afterAgentEnd?.(newMessages);
+          }
+        } catch (e) {
+          console.warn("[AgentLoop] afterAgentEnd hook failed:", e);
+        } finally {
+          stream.end(newMessages);
+        }
       }
     })();
     return stream;
@@ -19608,6 +19908,7 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
     const stream = createAgentStream();
     (async () => {
       const newMessages = [];
+      let afterAgentEndRan = false;
       try {
         try {
           await config.hooks?.beforeAgentStart?.();
@@ -19617,13 +19918,19 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
         const currentContext = { ...context };
         stream.push({ type: "agent_start" });
         stream.push({ type: "turn_start" });
+        let runLoopError;
+        let hasRunLoopError = false;
         try {
           await runLoop(currentContext, newMessages, config, signal, stream, streamFn);
         } catch (error) {
+          hasRunLoopError = true;
+          runLoopError = error;
           await notifyOnError(config, error, "runLoop");
-          endStreamWithError(stream, newMessages, config, signal, error);
-          return;
         }
+        if (hasRunLoopError) {
+          emitLoopErrorEvents(stream, newMessages, config, signal, runLoopError);
+        }
+        afterAgentEndRan = true;
         try {
           await config.hooks?.afterAgentEnd?.(newMessages);
         } catch (e) {
@@ -19633,7 +19940,16 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
         }
       } catch (error) {
         await notifyOnError(config, error, "agentLoopContinue");
-        endStreamWithError(stream, newMessages, config, signal, error);
+        emitLoopErrorEvents(stream, newMessages, config, signal, error);
+        try {
+          if (!afterAgentEndRan) {
+            await config.hooks?.afterAgentEnd?.(newMessages);
+          }
+        } catch (e) {
+          console.warn("[AgentLoop] afterAgentEnd hook failed:", e);
+        } finally {
+          stream.end(newMessages);
+        }
       }
     })();
     return stream;
@@ -22429,9 +22745,12 @@ Return a text-only successor handoff. Do not call any tools.` }],
     const payload = parseLockPayload(raw);
     let stale = false;
     if (payload) {
-      const sameHostDeadPid = payload.host === rt.hostname && payload.pid !== process.pid && !isPidAlive(payload.pid);
-      const expired = Date.now() - payload.acquiredAt >= staleMs || ageMs >= staleMs;
-      stale = sameHostDeadPid || expired;
+      const sameHost = Boolean(payload.host && rt.hostname && payload.host === rt.hostname);
+      if (sameHost) {
+        stale = payload.pid !== process.pid && !isPidAlive(payload.pid);
+      } else {
+        stale = ageMs >= staleMs;
+      }
     } else {
       stale = ageMs >= UNPARSEABLE_GRACE_MS;
     }
@@ -22454,7 +22773,7 @@ Return a text-only successor handoff. Do not call any tools.` }],
       const stat = rt.fs.lstatSync(lockPath);
       if (stat.isSymbolicLink()) return;
       const payload = parseLockPayload(rt.fs.readFileSync(lockPath, "utf8"));
-      if (payload && payload.token !== token) return;
+      if (!payload || payload.token !== token) return;
       rt.fs.unlinkSync(lockPath);
     } catch {
     }
@@ -22464,66 +22783,182 @@ Return a text-only successor handoff. Do not call any tools.` }],
     const staleMs = Math.max(1e3, options?.staleMs ?? 3e4);
     const retryMinMs = Math.max(1, options?.retryMinMs ?? 5);
     const retryMaxMs = Math.max(retryMinMs, options?.retryMaxMs ?? 20);
-    return {
-      withLock(lockPath, fn) {
-        const rt = getNodeLockRuntime();
-        if (!rt) return fn();
-        rt.fs.mkdirSync(rt.path.dirname(lockPath), { recursive: true });
-        lockTokenCounter += 1;
-        const token = `${process.pid}-${Date.now()}-${lockTokenCounter}-${Math.random().toString(36).slice(2)}`;
-        const deadline = Date.now() + timeoutMs;
-        let acquired = false;
-        while (!acquired) {
+    const activeInProcessLocks = /* @__PURE__ */ new Set();
+    const asyncMutexTails = /* @__PURE__ */ new Map();
+    let warnedNoCrossProcess = false;
+    const warnNoCrossProcessOnce = () => {
+      if (warnedNoCrossProcess) return;
+      warnedNoCrossProcess = true;
+      const msg = "[session-store] Cross-process file locking is unavailable on this non-Node host; falling back to in-process mutex serialization only.";
+      if (options?.onNoCrossProcessLock) {
+        options.onNoCrossProcessLock(msg);
+      } else {
+        try {
+          console.warn(msg);
+        } catch {
+        }
+      }
+    };
+    const resolveRuntime = () => options?.forceNonNode ? null : getNodeLockRuntime();
+    const withInProcessSyncGuard = (lockPath, fn) => {
+      if (activeInProcessLocks.has(lockPath)) {
+        throw new Error(`Session store lock already held in-process: ${lockPath}`);
+      }
+      activeInProcessLocks.add(lockPath);
+      try {
+        return fn();
+      } finally {
+        activeInProcessLocks.delete(lockPath);
+      }
+    };
+    const runWithAsyncQueue = async (lockPath, fn) => {
+      const prev = asyncMutexTails.get(lockPath) ?? Promise.resolve();
+      let release;
+      const current2 = new Promise((resolve2) => {
+        release = resolve2;
+      });
+      const tail = prev.then(() => current2, () => current2);
+      asyncMutexTails.set(lockPath, tail);
+      await prev;
+      try {
+        return await fn();
+      } finally {
+        release();
+        if (asyncMutexTails.get(lockPath) === tail) {
+          asyncMutexTails.delete(lockPath);
+        }
+      }
+    };
+    const tryOpenLockFileOnce = (rt, lockPath, token) => {
+      try {
+        const fd = rt.fs.openSync(lockPath, "wx", 384);
+        let wrotePayload = false;
+        try {
+          const payload = {
+            pid: process.pid,
+            host: rt.hostname,
+            token,
+            acquiredAt: Date.now()
+          };
+          rt.fs.writeFileSync(fd, JSON.stringify(payload), "utf8");
           try {
-            const fd = rt.fs.openSync(lockPath, "wx", 384);
-            let wrotePayload = false;
+            rt.fs.fsyncSync(fd);
+          } catch {
+          }
+          wrotePayload = true;
+        } finally {
+          try {
+            rt.fs.closeSync(fd);
+          } catch {
+          }
+          if (!wrotePayload) {
             try {
-              const payload = {
-                pid: process.pid,
-                host: rt.hostname,
-                token,
-                acquiredAt: Date.now()
-              };
-              rt.fs.writeFileSync(fd, JSON.stringify(payload), "utf8");
-              try {
-                rt.fs.fsyncSync(fd);
-              } catch {
-              }
-              wrotePayload = true;
-            } finally {
-              try {
-                rt.fs.closeSync(fd);
-              } catch {
-              }
-              if (!wrotePayload) {
-                try {
-                  rt.fs.unlinkSync(lockPath);
-                } catch {
-                }
-              }
+              rt.fs.unlinkSync(lockPath);
+            } catch {
             }
-            acquired = true;
-          } catch (error) {
-            const code = error?.code;
-            if (code !== "EEXIST") {
-              throw error;
-            }
-            if (tryReclaimStaleLock(rt, lockPath, staleMs)) {
-              continue;
-            }
-            const remaining = deadline - Date.now();
-            if (remaining <= 0) {
-              throw new Error(`Timed out waiting for session store lock: ${lockPath}`);
-            }
-            const jitter = retryMinMs + Math.floor(Math.random() * (retryMaxMs - retryMinMs + 1));
-            sleepSync(Math.min(jitter, remaining));
           }
         }
-        try {
-          return fn();
-        } finally {
-          releaseOwnedLock(rt, lockPath, token);
+        return true;
+      } catch (error) {
+        const code = error?.code;
+        if (code !== "EEXIST") {
+          throw error;
         }
+        return false;
+      }
+    };
+    const acquireFileLock = (rt, lockPath) => {
+      rt.fs.mkdirSync(rt.path.dirname(lockPath), { recursive: true });
+      lockTokenCounter += 1;
+      const token = `${process.pid}-${Date.now()}-${lockTokenCounter}-${Math.random().toString(36).slice(2)}`;
+      const deadline = Date.now() + timeoutMs;
+      while (!tryOpenLockFileOnce(rt, lockPath, token)) {
+        if (tryReclaimStaleLock(rt, lockPath, staleMs)) {
+          continue;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`Timed out waiting for session store lock: ${lockPath}`);
+        }
+        const jitter = retryMinMs + Math.floor(Math.random() * (retryMaxMs - retryMinMs + 1));
+        sleepSync(Math.min(jitter, remaining));
+      }
+      return token;
+    };
+    const acquireFileLockAsync = async (rt, lockPath) => {
+      rt.fs.mkdirSync(rt.path.dirname(lockPath), { recursive: true });
+      lockTokenCounter += 1;
+      const token = `${process.pid}-${Date.now()}-${lockTokenCounter}-${Math.random().toString(36).slice(2)}`;
+      const deadline = Date.now() + timeoutMs;
+      while (!tryOpenLockFileOnce(rt, lockPath, token)) {
+        if (tryReclaimStaleLock(rt, lockPath, staleMs)) {
+          continue;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`Timed out waiting for session store lock: ${lockPath}`);
+        }
+        const jitter = retryMinMs + Math.floor(Math.random() * (retryMaxMs - retryMinMs + 1));
+        const waitMs = Math.max(1, Math.min(jitter, remaining));
+        await new Promise((resolve2) => setTimeout(resolve2, waitMs));
+      }
+      return token;
+    };
+    return {
+      get supportsCrossProcessLock() {
+        return resolveRuntime() !== null;
+      },
+      withLock(lockPath, fn) {
+        const rt = resolveRuntime();
+        if (!rt) {
+          warnNoCrossProcessOnce();
+          return withInProcessSyncGuard(lockPath, fn);
+        }
+        return withInProcessSyncGuard(lockPath, () => {
+          const token = acquireFileLock(rt, lockPath);
+          try {
+            return fn();
+          } finally {
+            releaseOwnedLock(rt, lockPath, token);
+          }
+        });
+      },
+      withLockAsync(lockPath, fn) {
+        return runWithAsyncQueue(lockPath, async () => {
+          if (activeInProcessLocks.has(lockPath)) {
+            throw new Error(`Session store lock already held in-process: ${lockPath}`);
+          }
+          activeInProcessLocks.add(lockPath);
+          try {
+            const rt = resolveRuntime();
+            if (!rt) {
+              warnNoCrossProcessOnce();
+              return await fn();
+            }
+            const token = await acquireFileLockAsync(rt, lockPath);
+            const heartbeatMs = Math.max(250, Math.floor(staleMs / 3));
+            const heartbeat = setInterval(() => {
+              try {
+                const st = rt.fs.lstatSync(lockPath);
+                if (st.isSymbolicLink() || !st.isFile()) return;
+                const payload = parseLockPayload(rt.fs.readFileSync(lockPath, "utf8"));
+                if (!payload || payload.token !== token) return;
+                const now = /* @__PURE__ */ new Date();
+                rt.fs.utimesSync(lockPath, now, now);
+              } catch {
+              }
+            }, heartbeatMs);
+            heartbeat.unref?.();
+            try {
+              return await fn();
+            } finally {
+              clearInterval(heartbeat);
+              releaseOwnedLock(rt, lockPath, token);
+            }
+          } finally {
+            activeInProcessLocks.delete(lockPath);
+          }
+        });
       }
     };
   }
@@ -25991,34 +26426,52 @@ ${summary2}`;
         if (!dispatched) continue;
         break;
       }
-      this.options.emit({ type: "queued_turn_dispatched", queuedInput: cloneQueuedInput(dispatched) });
       if (!dispatched.deliveredToAgent) {
         const originalMessages = dispatched.messages;
-        const prepared = await this.options.preparePromptMessages(dispatched.messages, {
-          source: dispatched.source,
-          streamingBehavior: dispatched.mode,
-          displayText: dispatched.displayText,
-          dedupeKey: dispatched.dedupeKey,
-          clearEditor: dispatched.clearEditor,
-          visibility: dispatched.visibility
-        });
-        if (generation !== this.generation) return false;
-        if (prepared.handled) return true;
-        if (prepared.systemPrompt !== void 0) {
-          this.options.agent.setSystemPrompt(prepared.systemPrompt);
+        let prepared;
+        try {
+          prepared = await this.options.preparePromptMessages(dispatched.messages, {
+            source: dispatched.source,
+            streamingBehavior: dispatched.mode,
+            displayText: dispatched.displayText,
+            dedupeKey: dispatched.dedupeKey,
+            clearEditor: dispatched.clearEditor,
+            visibility: dispatched.visibility
+          });
+        } catch (error) {
+          if (generation === this.generation && !this.options.getDisposed()) {
+            if (this.options.isStreaming()) {
+              dispatched.messages = originalMessages;
+              this.options.queue.unshift(dispatched);
+              this.busyRearm();
+              return false;
+            }
+            if (this.options.queue.length > 0 && !this.options.isRecoveryTerminal()) this.armTimer(0);
+          }
+          throw error;
         }
-        dispatched.messages = prepared.messages;
-        if (this.options.isStreaming()) {
+        if (generation !== this.generation || this.options.getDisposed()) return false;
+        if (prepared.handled) {
+          if (this.options.queue.length > 0 && !this.options.getDisposed() && !this.options.isRecoveryTerminal()) this.armTimer(0);
+          return true;
+        }
+        if (this.options.isRecoveryTerminal()) {
+          dispatched.messages = originalMessages;
+          this.options.queue.unshift(dispatched);
+          return false;
+        }
+        if (this.options.isStreaming() || this.options.isBlockedByRuntimePolicy()) {
           dispatched.messages = originalMessages;
           this.options.queue.unshift(dispatched);
           this.busyRearm();
           return false;
         }
+        if (prepared.systemPrompt !== void 0) this.options.agent.setSystemPrompt(prepared.systemPrompt);
+        dispatched.messages = prepared.messages;
       }
+      this.options.emit({ type: "queued_turn_dispatched", queuedInput: cloneQueuedInput(dispatched) });
       if (dispatched.deliveredToAgent || this.options.agent.state.messages.at(-1)?.role === "assistant") {
-        if (!dispatched.deliveredToAgent) {
-          this.options.queue.deliverToAgent(dispatched);
-        }
+        if (!dispatched.deliveredToAgent) this.options.queue.deliverToAgent(dispatched);
         await this.options.continueTurn();
       } else {
         await this.options.agent.prompt(dispatched.messages);
@@ -26031,15 +26484,12 @@ ${summary2}`;
       return this.busyRearm();
     }
     ensurePending() {
-      if (this.pendingDispatch) return;
-      this.pendingDispatch = new Promise((resolve2) => {
+      if (!this.pendingDispatch) this.pendingDispatch = new Promise((resolve2) => {
         this.resolvePendingDispatch = resolve2;
       });
     }
     resolvePending() {
-      if (this.dispatchTimer !== void 0) {
-        return;
-      }
+      if (this.dispatchTimer !== void 0) return;
       const resolve2 = this.resolvePendingDispatch;
       this.pendingDispatch = void 0;
       this.resolvePendingDispatch = void 0;
@@ -41564,11 +42014,13 @@ ${tools.map((tool) => buildToolLine(tool, mode)).filter(Boolean).join("\n")}
       if (released) return;
       released = true;
       release();
+    };
+    SEARCH_PROVIDER_QUEUE.set(key, queued);
+    void queued.finally(() => {
       if (SEARCH_PROVIDER_QUEUE.get(key) === queued) {
         SEARCH_PROVIDER_QUEUE.delete(key);
       }
-    };
-    SEARCH_PROVIDER_QUEUE.set(key, queued);
+    });
     try {
       await waitForQueueSlot(previous, signal);
     } catch (err) {
@@ -42334,6 +42786,17 @@ Perform a web search for the query: ${params.input.query}`
   }
 
   // ../../packages/shared-headless-capabilities/src/web-fetch-safe-transport.ts
+  var DEFAULT_MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
+  var MAX_CONTENT_ENCODINGS = 5;
+  function createDecompressedLimitError(limitBytes, observedBytes) {
+    const err = new Error(
+      `Decompressed response exceeded maximum allowed size (${observedBytes} bytes; max ${limitBytes}).`
+    );
+    err.name = "DecompressedBodyTooLargeError";
+    err.code = "body_truncated";
+    err.observedBytes = observedBytes;
+    return err;
+  }
   var BlockedPrivateIpError = class extends Error {
     code = "BLOCKED_PRIVATE_HOST";
     hostname;
@@ -42363,11 +42826,13 @@ Perform a web search for the query: ${params.input.query}`
       const dns = req("node:dns");
       const http = req("node:http");
       const https = req("node:https");
-      if (typeof dns?.promises?.lookup !== "function" || typeof http?.request !== "function" || typeof https?.request !== "function") {
+      const net = req("node:net");
+      const zlib = req("node:zlib");
+      if (typeof dns?.promises?.lookup !== "function" || typeof http?.request !== "function" || typeof https?.request !== "function" || typeof net?.isIP !== "function" || typeof zlib?.createGunzip !== "function" || typeof zlib?.createInflate !== "function" || typeof zlib?.createBrotliDecompress !== "function") {
         cachedNodeNet = null;
         return null;
       }
-      cachedNodeNet = { dns, http, https };
+      cachedNodeNet = { dns, http, https, net, zlib };
       return cachedNodeNet;
     } catch {
       cachedNodeNet = null;
@@ -42422,12 +42887,61 @@ Perform a web search for the query: ${params.input.query}`
   function isNullBodyStatus(status) {
     return status === 101 || status === 204 || status === 205 || status === 304;
   }
+  function parseContentEncodings(rawHeader) {
+    if (!rawHeader) return [];
+    const parts = Array.isArray(rawHeader) ? rawHeader : [rawHeader];
+    const encodings = [];
+    for (const part of parts) {
+      for (const token of part.split(",")) {
+        const normalized = token.trim().toLowerCase();
+        if (normalized && normalized !== "identity") {
+          encodings.push(normalized);
+        }
+      }
+    }
+    return encodings;
+  }
+  function createDecompressionChain(zlib, encodings, maxDecompressedBytes) {
+    if (encodings.length === 0) return { transforms: [], supported: true };
+    if (encodings.length > MAX_CONTENT_ENCODINGS) {
+      throw new Error(`Too many Content-Encoding layers (${encodings.length}; max ${MAX_CONTENT_ENCODINGS})`);
+    }
+    for (const enc of encodings) {
+      if (enc !== "gzip" && enc !== "x-gzip" && enc !== "deflate" && enc !== "br") {
+        return { transforms: [], supported: false };
+      }
+    }
+    const maxOutputLength = maxDecompressedBytes + 1;
+    const transforms = [];
+    for (let i2 = encodings.length - 1; i2 >= 0; i2--) {
+      const enc = encodings[i2];
+      if (enc === "gzip" || enc === "x-gzip") {
+        transforms.push(zlib.createGunzip({ maxOutputLength }));
+      } else if (enc === "deflate") {
+        transforms.push(zlib.createInflate({ maxOutputLength }));
+      } else if (enc === "br") {
+        transforms.push(zlib.createBrotliDecompress({ maxOutputLength }));
+      }
+    }
+    return { transforms, supported: true };
+  }
+  function hasHeaderCaseInsensitive(headers, name) {
+    const target = name.toLowerCase();
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === target) return true;
+    }
+    return false;
+  }
   function createNodeDnsPinnedFetch(options) {
     const mods = loadNodeNetModules();
     if (!mods) {
       throw new Error("createNodeDnsPinnedFetch requires a Node.js runtime.");
     }
-    const { dns, http, https } = mods;
+    const { dns, http, https, net, zlib } = mods;
+    const maxDecompressedBytes = Math.max(
+      1,
+      Math.floor(options.maxDecompressedBytes ?? DEFAULT_MAX_DECOMPRESSED_BYTES)
+    );
     const resolveAll = options.resolveAddresses ?? (async (hostname) => {
       const entries = await dns.promises.lookup(hostname, { all: true, verbatim: true });
       return entries.map((entry) => ({
@@ -42451,6 +42965,9 @@ Perform a web search for the query: ${params.input.query}`
       }
       const method = (init?.method ?? "GET").toUpperCase();
       const headers = toOutgoingHeaders(init?.headers);
+      if (!hasHeaderCaseInsensitive(headers, "accept-encoding")) {
+        headers["accept-encoding"] = "gzip, deflate, br";
+      }
       const isHttps = parsed.protocol === "https:";
       const port = parsed.port ? Number.parseInt(parsed.port, 10) : isHttps ? 443 : 80;
       const pinnedLookup = (hostname, lookupOptions, callback) => {
@@ -42518,29 +43035,78 @@ Perform a web search for the query: ${params.input.query}`
           headers,
           agent: false,
           lookup: pinnedLookup,
-          ...isHttps ? { servername: rawHostname } : {}
+          ...isHttps && !net.isIP(rawHostname) ? { servername: rawHostname } : {}
         };
         const req = (isHttps ? https : http).request(requestOptions, (res) => {
           if (settled) {
             res.destroy();
             return;
           }
-          settled = true;
           const status = res.statusCode ?? 200;
+          if (!Number.isInteger(status) || status < 200 || status > 599) {
+            res.destroy();
+            fail(new Error(`Invalid HTTP status code received from upstream: ${status}`));
+            return;
+          }
           const statusText = res.statusMessage ?? "";
           const responseHeaders = toResponseHeaders(res.headers);
           const detachResponseAbort = () => {
             cleanupAbort();
           };
           if (method === "HEAD" || isNullBodyStatus(status)) {
+            let response2;
+            try {
+              response2 = new Response(null, { status, statusText, headers: responseHeaders });
+            } catch (err) {
+              res.destroy();
+              fail(err);
+              return;
+            }
+            settled = true;
             res.resume();
             detachResponseAbort();
-            resolve2(new Response(null, { status, statusText, headers: responseHeaders }));
+            resolve2(response2);
             return;
           }
+          const encodings = parseContentEncodings(res.headers["content-encoding"]);
+          let transforms = [];
+          try {
+            const chain = createDecompressionChain(zlib, encodings, maxDecompressedBytes);
+            transforms = chain.transforms;
+            if (chain.supported && transforms.length > 0) {
+              responseHeaders.delete("content-encoding");
+              responseHeaders.delete("content-length");
+            }
+          } catch (err) {
+            res.destroy();
+            fail(err);
+            return;
+          }
+          let output = res;
+          for (const transform of transforms) {
+            output = output.pipe(transform);
+          }
+          const destroyAllStreams = () => {
+            for (const transform of transforms) {
+              if (!transform.destroyed) {
+                transform.destroy();
+              }
+            }
+            if (!res.destroyed) {
+              res.destroy();
+            }
+          };
+          const normalizeStreamError = (err) => {
+            if (transforms.length > 0 && err instanceof Error && err.code === "ERR_BUFFER_TOO_LARGE") {
+              return createDecompressedLimitError(maxDecompressedBytes, maxDecompressedBytes + 1);
+            }
+            return err;
+          };
           const stream = new ReadableStream({
             start(controller) {
               let streamClosed = false;
+              let outputEnded = false;
+              let decompressedBytes = 0;
               const closeOnce = () => {
                 if (streamClosed) return;
                 streamClosed = true;
@@ -42551,39 +43117,72 @@ Perform a web search for the query: ${params.input.query}`
                 if (streamClosed) return;
                 streamClosed = true;
                 detachResponseAbort();
-                controller.error(err);
+                destroyAllStreams();
+                controller.error(normalizeStreamError(err));
               };
-              res.on("data", (chunk) => {
+              if (transforms.length > 0) {
+                res.on("error", (err) => errorOnce(err));
+                res.on("close", () => {
+                  if (!res.complete) {
+                    errorOnce(signal?.aborted ? createAbortError(signal) : new Error("Response stream closed before completion"));
+                  }
+                });
+                for (const transform of transforms) {
+                  transform.on("error", (err) => errorOnce(err));
+                }
+              }
+              output.on("data", (chunk) => {
                 if (streamClosed) return;
                 const bytes = typeof chunk === "string" ? new TextEncoder().encode(chunk) : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+                if (transforms.length > 0) {
+                  decompressedBytes += bytes.byteLength;
+                  if (decompressedBytes > maxDecompressedBytes) {
+                    errorOnce(createDecompressedLimitError(maxDecompressedBytes, decompressedBytes));
+                    return;
+                  }
+                }
                 controller.enqueue(bytes);
                 if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-                  res.pause();
+                  output.pause();
                 }
               });
-              res.on("end", () => closeOnce());
-              res.on("error", (err) => errorOnce(err));
-              res.on("close", () => {
-                if (!res.complete) {
-                  errorOnce(signal?.aborted ? createAbortError(signal) : new Error("Response stream closed before completion"));
-                } else {
-                  closeOnce();
+              output.on("end", () => {
+                outputEnded = true;
+                closeOnce();
+              });
+              if (transforms.length === 0) {
+                output.on("error", (err) => errorOnce(err));
+              }
+              output.on("close", () => {
+                if (!outputEnded) {
+                  if (transforms.length === 0 && res.complete) {
+                    closeOnce();
+                  } else {
+                    errorOnce(signal?.aborted ? createAbortError(signal) : new Error("Response stream closed before completion"));
+                  }
                 }
               });
             },
             pull() {
-              if (!res.destroyed) {
-                res.resume();
+              if (!output.destroyed) {
+                output.resume();
               }
             },
             cancel() {
               detachResponseAbort();
-              if (!res.destroyed) {
-                res.destroy();
-              }
+              destroyAllStreams();
             }
           });
-          resolve2(new Response(stream, { status, statusText, headers: responseHeaders }));
+          let response;
+          try {
+            response = new Response(stream, { status, statusText, headers: responseHeaders });
+          } catch (err) {
+            destroyAllStreams();
+            fail(err);
+            return;
+          }
+          settled = true;
+          resolve2(response);
         });
         req.on("error", (err) => fail(err));
         if (signal) {
@@ -43045,7 +43644,21 @@ Perform a web search for the query: ${params.input.query}`
             "user-agent": "Pie web_fetch/1.0",
             accept: "text/html,application/xhtml+xml,text/plain,application/pdf,*/*;q=0.8"
           };
-          const fetchImpl = deps.fetch ?? (!allowPrivate && isNodeDnsPinnedFetchAvailable() ? getDefaultSafeNodeFetch() : fetch);
+          const isGlobalFetch = deps.fetch === globalThis.fetch;
+          let fetchImpl;
+          if (allowPrivate) {
+            fetchImpl = deps.fetch ?? fetch;
+          } else if (deps.fetch && !isGlobalFetch) {
+            fetchImpl = deps.fetch;
+          } else if (isNodeDnsPinnedFetchAvailable()) {
+            fetchImpl = getDefaultSafeNodeFetch();
+          } else {
+            return {
+              content: [{ type: "text", text: `Blocked web_fetch request: DNS-pinned transport is unavailable while private hosts are blocked.` }],
+              details: { url, sourceUrl: url, durationMs: Date.now() - start, failureCategory: "blocked_private_host" },
+              isError: true
+            };
+          }
           const doFetch = (target) => fetchImpl(target, {
             method: "GET",
             // Redirects are followed manually in the loop below so that every
