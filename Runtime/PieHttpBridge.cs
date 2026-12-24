@@ -10,8 +10,6 @@ using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net;
-using System.Net.Security;
-using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -171,6 +169,19 @@ namespace Pie
         public static UploadHandlerRaw CreateUtf8UploadHandler(string body)
         {
             var payload = Encoding.UTF8.GetBytes(body ?? string.Empty);
+            return new UploadHandlerRaw(payload);
+        }
+
+        /// <summary>
+        /// Create an UploadHandlerRaw from a base64-encoded binary payload.
+        /// Used by UnityHttpClient when callers pass binary request bodyBytes
+        /// (e.g., audio/image uploads) through the UnityWebRequest fallback.
+        /// </summary>
+        public static UploadHandlerRaw CreateBase64UploadHandler(string base64Payload)
+        {
+            var payload = string.IsNullOrEmpty(base64Payload)
+                ? Array.Empty<byte>()
+                : Convert.FromBase64String(base64Payload);
             return new UploadHandlerRaw(payload);
         }
 

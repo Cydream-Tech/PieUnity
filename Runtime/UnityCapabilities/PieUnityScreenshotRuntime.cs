@@ -234,12 +234,12 @@ namespace Pie.Unity.Capabilities
                 }
                 finally
                 {
-                    UnityEngine.Object.Destroy(readable);
+                    DestroyObject(readable);
                 }
             }
             finally
             {
-                UnityEngine.Object.Destroy(captured);
+                DestroyObject(captured);
             }
         }
 
@@ -278,7 +278,7 @@ namespace Pie.Unity.Capabilities
             }
             finally
             {
-                UnityEngine.Object.Destroy(tagged);
+                DestroyObject(tagged);
             }
         }
 
@@ -315,7 +315,7 @@ namespace Pie.Unity.Capabilities
                     // Ownership transfers to the caller only after successful
                     // initialization; destroy on failure so the native texture
                     // is not leaked (review finding).
-                    UnityEngine.Object.Destroy(copy);
+                    DestroyObject(copy);
                     throw;
                 }
             }
@@ -350,7 +350,7 @@ namespace Pie.Unity.Capabilities
                 }
                 catch
                 {
-                    UnityEngine.Object.Destroy(texture);
+                    DestroyObject(texture);
                     throw;
                 }
             }
@@ -463,7 +463,7 @@ namespace Pie.Unity.Capabilities
                 }
                 finally
                 {
-                    UnityEngine.Object.Destroy(texture);
+                    DestroyObject(texture);
                 }
             }
             finally
@@ -491,6 +491,16 @@ namespace Pie.Unity.Capabilities
             return png ?? Array.Empty<byte>();
         }
 
+        private static void DestroyObject(UnityEngine.Object obj)
+        {
+            if (obj == null)
+                return;
+            if (Application.isPlaying)
+                UnityEngine.Object.Destroy(obj);
+            else
+                UnityEngine.Object.DestroyImmediate(obj);
+        }
+
         private static bool IsLinearColorSpace()
         {
             return QualitySettings.activeColorSpace == ColorSpace.Linear;
@@ -501,7 +511,9 @@ namespace Pie.Unity.Capabilities
             if (string.IsNullOrWhiteSpace(path))
                 return null;
             var normalized = path.Trim().Replace('\\', '/');
-            if (normalized.StartsWith("/", StringComparison.Ordinal))
+            if (normalized.StartsWith("/", StringComparison.Ordinal)
+                || normalized.IndexOf(':') >= 0
+                || Path.IsPathRooted(normalized))
                 return null;
             var parts = normalized.Split('/');
             var depth = 0;

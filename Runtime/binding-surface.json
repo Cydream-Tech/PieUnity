@@ -85,7 +85,7 @@
     {
       "name": "Pie.GameUse.PieInputHands",
       "assembly": "Pie.Runtime",
-      "usedBy": "game-use input synthesis: Press/Hold/Release/ReleaseAll/SetAxis/HeldKeys/SetEpisodeActive (Input System state events)"
+      "usedBy": "game-use input synthesis: BeginOwnedInput/EndOwnedInput/Press/Hold/Release/ReleaseAll/MouseLook/MouseButton/Gamepad/Touch/HeldKeys (Input System virtual devices)"
     },
     {
       "name": "Pie.GameUse.PieVisualCapture",

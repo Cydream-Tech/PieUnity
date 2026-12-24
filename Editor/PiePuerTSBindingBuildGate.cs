@@ -50,6 +50,11 @@ namespace Pie.Editor
             var target = isServer
                 ? NamedBuildTarget.Server
                 : NamedBuildTarget.FromBuildTargetGroup(report.summary.platformGroup);
+            if (!isServer)
+            {
+                try { PiePuerTSBindingGenerator.EnsureInputSystemDefinesConsistent(); }
+                catch (System.Exception ex) { throw new BuildFailedException(ex.Message); }
+            }
             if (PlayerSettings.GetScriptingBackend(target) != ScriptingImplementation.IL2CPP)
                 return;
 

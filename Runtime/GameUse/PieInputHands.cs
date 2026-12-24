@@ -1,6 +1,7 @@
 #if ENABLE_INPUT_SYSTEM
 using System;
 using System.Collections.Generic;
+using System.Text;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.LowLevel;
@@ -552,7 +553,30 @@ string keyName)
             return Enum.IsDefined(typeof(Key), key) && key != Key.None ? key : (Key?)null;
         }
 
-        private static string Escape(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t");
+        private static string Escape(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "";
+            var sb = new StringBuilder(value.Length + 8);
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                switch (c)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '"': sb.Append("\\\""); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4"));
+                        else sb.Append(c);
+                        break;
+                }
+            }
+            return sb.ToString();
+        }
         private static string Json(bool ok, string error) => $"{{\"ok\":{ok.ToString().ToLowerInvariant()}{(error == null ? "" : $",\"error\":\"{Escape(error)}\"")}}}";
 
         /// <summary>Applies queued state before Dynamic input processing; created on first use.</summary>

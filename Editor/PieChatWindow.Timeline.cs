@@ -34,7 +34,11 @@ namespace Pie.Editor
                 ThumbnailOrder.Add(path);
                 return cached;
             }
-            if (ThumbnailCache.ContainsKey(path)) ThumbnailCache.Remove(path);
+            if (ThumbnailCache.ContainsKey(path))
+            {
+                ThumbnailCache.Remove(path);
+                ThumbnailOrder.Remove(path);
+            }
 
             byte[] bytes;
             try { bytes = File.ReadAllBytes(path); }
@@ -71,6 +75,7 @@ namespace Pie.Editor
             }
 
             ThumbnailCache[path] = thumb;
+            ThumbnailOrder.Remove(path);
             ThumbnailOrder.Add(path);
             while (ThumbnailOrder.Count > ThumbnailCacheCap)
             {

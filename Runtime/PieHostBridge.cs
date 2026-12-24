@@ -29,6 +29,17 @@ namespace Pie
             return LegacyHandlers.Remove(name);
         }
 
+        public static bool Unregister(string name, Func<string, string> expectedHandler)
+        {
+            if (string.IsNullOrWhiteSpace(name) || expectedHandler == null)
+                return false;
+            if (!LegacyHandlers.TryGetValue(name, out var current))
+                return false;
+            if (!Equals(current, expectedHandler))
+                return false;
+            return LegacyHandlers.Remove(name);
+        }
+
         public static void Clear()
         {
             LegacyHandlers.Clear();

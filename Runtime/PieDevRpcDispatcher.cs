@@ -3,6 +3,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Pie
 {
@@ -15,7 +16,7 @@ namespace Pie
         private sealed class WorkItem
         {
             public Func<string> action;
-            public ManualResetEventSlim done;
+            public TaskCompletionSource<bool> done;
             public string result;
             public Exception error;
             public int state;
@@ -60,11 +61,11 @@ namespace Pie
             var item = new WorkItem
             {
                 action = action,
-                done = new ManualResetEventSlim(false),
+                done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously),
             };
 
             Queue.Enqueue(item);
-            if (!item.done.Wait(timeoutMs))
+            if (!item.done.Task.Wait(timeoutMs))
             {
                 Interlocked.CompareExchange(ref item.state, 2, 0);
                 throw new TimeoutException("Timed out waiting for Unity main thread.");
@@ -88,7 +89,7 @@ namespace Pie
                 Interlocked.Decrement(ref _pendingCount);
                 if (Interlocked.CompareExchange(ref item.state, 1, 0) != 0)
                 {
-                    item.done.Set();
+                    item.done.TrySetResult(true);
                     continue;
                 }
                 executed++;
@@ -102,7 +103,7 @@ namespace Pie
                 }
                 finally
                 {
-                    item.done.Set();
+                    item.done.TrySetResult(true);
                 }
             }
         }

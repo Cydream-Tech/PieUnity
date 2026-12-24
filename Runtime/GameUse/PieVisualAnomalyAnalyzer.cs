@@ -60,6 +60,56 @@ namespace Pie.GameUse
     }
 
     /// <summary>
+    /// Compact single-frame pixel &amp; orientation statistics extracted from a bottom-up
+    /// Unity RGBA buffer (row 0 = visual bottom, row height-1 = visual top).
+    /// Enables deterministic black/white/magenta checks and cross-backend Y-flip detection
+    /// (Metal / D3D11 / Vulkan / OpenGL) without extra GPU passes.
+    /// </summary>
+    public readonly struct PieVisualFrameStats
+    {
+        public readonly bool Valid;
+        public readonly float MeanLuma;
+        public readonly float LumaStdDev;
+        public readonly float BlackRatio;
+        public readonly float WhiteRatio;
+        public readonly float MagentaRatio;
+        public readonly float TopMeanR;
+        public readonly float TopMeanG;
+        public readonly float TopMeanB;
+        public readonly float BottomMeanR;
+        public readonly float BottomMeanG;
+        public readonly float BottomMeanB;
+
+        public PieVisualFrameStats(
+            bool valid,
+            float meanLuma,
+            float lumaStdDev,
+            float blackRatio,
+            float whiteRatio,
+            float magentaRatio,
+            float topMeanR,
+            float topMeanG,
+            float topMeanB,
+            float bottomMeanR,
+            float bottomMeanG,
+            float bottomMeanB)
+        {
+            Valid = valid;
+            MeanLuma = meanLuma;
+            LumaStdDev = lumaStdDev;
+            BlackRatio = blackRatio;
+            WhiteRatio = whiteRatio;
+            MagentaRatio = magentaRatio;
+            TopMeanR = topMeanR;
+            TopMeanG = topMeanG;
+            TopMeanB = topMeanB;
+            BottomMeanR = bottomMeanR;
+            BottomMeanG = bottomMeanG;
+            BottomMeanB = bottomMeanB;
+        }
+    }
+
+    /// <summary>
     /// Summary of visual health metrics extracted from one downsampled RGBA frame.
     /// Pure C# — zero Unity rendering dependencies so it runs identically in
     /// AsyncGPUReadback callbacks and offline dotnet tests.
@@ -400,6 +450,80 @@ namespace Pie.GameUse
                 leftM,
                 centerM,
                 rightM);
+        }
+
+        /// <summary>
+        /// Computes single-frame luminance, anomaly ratios, and top-half vs bottom-half
+        /// mean RGB on a bottom-up Unity RGBA buffer (y=0 is visual bottom, y=height-1 is
+        /// visual top — matching ImageConversion.EncodeArrayToPNG/JPG row order).
+        /// </summary>
+        public static PieVisualFrameStats ComputeFrameStats(byte[] rgba, int width, int height)
+        {
+            if (rgba == null || width <= 0 || height <= 0) return default;
+            int maxPixels = rgba.Length / 4;
+            if (width > maxPixels || height > maxPixels || (long)width * height > maxPixels) return default;
+
+            int stepX = Math.Max(1, width / 64);
+            int stepY = Math.Max(1, height / 64);
+            int midY = height / 2;
+            int sampled = 0;
+            int black = 0, white = 0, magenta = 0;
+            double lumaSum = 0.0, lumaSqSum = 0.0;
+            double topR = 0.0, topG = 0.0, topB = 0.0;
+            double botR = 0.0, botG = 0.0, botB = 0.0;
+            int topCount = 0, botCount = 0;
+
+            for (int y = 0; y < height; y += stepY)
+            {
+                int rowOffset = y * width * 4;
+                // Unity bottom-up layout: high y = visual top, low y = visual bottom.
+                bool isVisualTop = y >= midY;
+                for (int x = 0; x < width; x += stepX)
+                {
+                    int idx = rowOffset + x * 4;
+                    byte r = rgba[idx];
+                    byte g = rgba[idx + 1];
+                    byte b = rgba[idx + 2];
+                    double luma = 0.299 * r + 0.587 * g + 0.114 * b;
+                    lumaSum += luma;
+                    lumaSqSum += luma * luma;
+                    sampled++;
+
+                    if (r <= 10 && g <= 10 && b <= 10) black++;
+                    if (r >= 247 && g >= 247 && b >= 247) white++;
+                    if (r >= 220 && g <= 35 && b >= 220) magenta++;
+
+                    if (isVisualTop)
+                    {
+                        topR += r; topG += g; topB += b; topCount++;
+                    }
+                    else
+                    {
+                        botR += r; botG += g; botB += b; botCount++;
+                    }
+                }
+            }
+
+            if (sampled == 0) return default;
+            double mean = lumaSum / sampled;
+            double variance = Math.Max(0.0, (lumaSqSum / sampled) - (mean * mean));
+            float stdDev = (float)Math.Sqrt(variance);
+            float tInv = topCount > 0 ? 1f / topCount : 0f;
+            float bInv = botCount > 0 ? 1f / botCount : 0f;
+
+            return new PieVisualFrameStats(
+                true,
+                (float)mean,
+                stdDev,
+                (float)black / sampled,
+                (float)white / sampled,
+                (float)magenta / sampled,
+                (float)(topR * tInv),
+                (float)(topG * tInv),
+                (float)(topB * tInv),
+                (float)(botR * bInv),
+                (float)(botG * bInv),
+                (float)(botB * bInv));
         }
     }
 }

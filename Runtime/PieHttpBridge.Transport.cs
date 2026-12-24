@@ -10,7 +10,6 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -228,7 +227,7 @@ namespace Pie
         {
             var readTask = reader.ReadAsync(state.PendingReadChars, 0, state.PendingReadChars.Length);
             if (readTask.IsCompleted)
-                return readTask.Result;
+                return await readTask;
 
             var cancelSignal = new TaskCompletionSource<bool>();
             using var cancelRegistration = state.Cts.Token.Register(() =>
@@ -239,7 +238,7 @@ namespace Pie
             });
             var completed = await Task.WhenAny(readTask, cancelSignal.Task);
             if (completed == readTask)
-                return readTask.Result;
+                return await readTask;
 
             throw new OperationCanceledException(state.Cts.Token);
         }
@@ -711,6 +710,8 @@ namespace Pie
             public readonly StringBuilder ManagedLineBuffer = new StringBuilder(256);
 
             public readonly CancellationTokenSource Cts = new CancellationTokenSource();
+            public CancellationTokenRegistration NativeCancelReg;
+            private int _ctsRefCount = 2;
             public Task WorkerTask = null;
             public volatile bool IsComplete = false;
             public volatile int StatusCode = -1;
@@ -718,8 +719,6 @@ namespace Pie
             public volatile bool TerminalPushed = false;
             public string Error = null;
             public UnityWebRequest NativeRequest = null;
-            public TcpClient NativeTcpClient = null;
-            public Stream NativeStream = null;
             public HttpResponseMessage ManagedResponse = null;
             public Stream ManagedStream = null;
             public readonly long StartedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -732,6 +731,14 @@ namespace Pie
             public readonly List<byte> ByteLineBuffer = new List<byte>(4096);
 
             public RequestState(int id) { Id = id; }
+
+            public void ReleaseCts()
+            {
+                if (Interlocked.Decrement(ref _ctsRefCount) == 0)
+                {
+                    try { Cts.Dispose(); } catch { }
+                }
+            }
         }
 
         /// <summary>

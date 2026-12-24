@@ -11,7 +11,7 @@ namespace Pie.GameUse
     public static class PieGameWatch
     {
         private const int MaxEntries = 256;
-        private const string Empty = "{\"logCursor\":0,\"errorCount\":0,\"warningCount\":0,\"newEntries\":[],\"frameCount\":0,\"avgFrameMs\":0,\"worstFrameMs\":0,\"over33\":0,\"over50\":0,\"managedHeapBytes\":0,\"managedHeapStartBytes\":0,\"managedHeapPeakBytes\":0,\"managedHeapDeltaBytes\":0,\"managedHeapPeakDeltaBytes\":0,\"allocatedMemoryBytes\":0,\"gcGen0Delta\":0,\"gcGen1Delta\":0,\"gcGen2Delta\":0,\"visualSamples\":0,\"maxMagentaRatio\":0,\"maxBlackRatio\":0,\"blackFrameLumaStdDev\":255,\"maxWhiteRatio\":0,\"whiteFrameLumaStdDev\":255,\"minLumaStdDev\":0,\"maxFrozenStreak\":0,\"positionSamples\":0,\"stuckWindowSeconds\":0,\"stuckNetDisplacement\":0,\"stuckPathLength\":0,\"visitedCells\":0}";
+        private const string Empty = "{\"logCursor\":0,\"errorCount\":0,\"warningCount\":0,\"newEntries\":[],\"frameCount\":0,\"avgFrameMs\":0,\"worstFrameMs\":0,\"over33\":0,\"over50\":0,\"managedHeapBytes\":0,\"managedHeapStartBytes\":0,\"managedHeapPeakBytes\":0,\"managedHeapDeltaBytes\":0,\"managedHeapPeakDeltaBytes\":0,\"allocatedMemoryBytes\":0,\"gcGen0Delta\":0,\"gcGen1Delta\":0,\"gcGen2Delta\":0,\"profilerSamples\":0,\"mainThreadP50Ms\":0,\"mainThreadP95Ms\":0,\"mainThreadMaxMs\":0,\"gcAllocBytesTotal\":0,\"gcAllocBytesMaxFrame\":0,\"gcAllocCountTotal\":0,\"drawCallsAvg\":0,\"drawCallsMax\":0,\"setPassCallsMax\":0,\"trianglesMax\":0,\"visualSamples\":0,\"maxMagentaRatio\":0,\"maxBlackRatio\":0,\"blackFrameLumaStdDev\":255,\"maxWhiteRatio\":0,\"whiteFrameLumaStdDev\":255,\"minLumaStdDev\":0,\"maxFrozenStreak\":0,\"positionSamples\":0,\"stuckWindowSeconds\":0,\"stuckNetDisplacement\":0,\"stuckPathLength\":0,\"visitedCells\":0}";
         private static PieGameWatchDriver _driver;
 
         [UnityEngine.Scripting.Preserve]
@@ -61,7 +61,8 @@ namespace Pie.GameUse
             _driver = null;
             if (!driver) return;
             driver.enabled = false; // unsubscribe now; Destroy is end-of-frame
-            UnityEngine.Object.Destroy(driver.gameObject);
+            if (Application.isPlaying) UnityEngine.Object.Destroy(driver.gameObject);
+            else UnityEngine.Object.DestroyImmediate(driver.gameObject);
         }
 
         [Serializable]
@@ -73,6 +74,11 @@ namespace Pie.GameUse
             public List<string> newEntries = new List<string>();
             public long managedHeapBytes, managedHeapStartBytes, managedHeapPeakBytes, managedHeapDeltaBytes, managedHeapPeakDeltaBytes, allocatedMemoryBytes;
             public int gcGen0Delta, gcGen1Delta, gcGen2Delta;
+            public int profilerSamples;
+            public float mainThreadP50Ms, mainThreadP95Ms, mainThreadMaxMs;
+            public long gcAllocBytesTotal, gcAllocBytesMaxFrame, gcAllocCountTotal;
+            public float drawCallsAvg;
+            public long drawCallsMax, setPassCallsMax, trianglesMax;
             public int visualSamples, maxFrozenStreak;
             public float maxMagentaRatio, maxBlackRatio, blackFrameLumaStdDev, maxWhiteRatio, whiteFrameLumaStdDev, minLumaStdDev;
             public List<PieVisualRatioStdDevPair> blackSamples = new List<PieVisualRatioStdDevPair>();
@@ -101,6 +107,7 @@ namespace Pie.GameUse
             private readonly PieVisualAnomalyTracker _visual = new PieVisualAnomalyTracker();
             private readonly List<PositionBucket> _positions = new List<PositionBucket>(256);
             private readonly HashSet<long> _visitedCells = new HashSet<long>();
+            private PieProfilerSession _profiler;
 
             private int _logCursor, _frameCursor;
             private long _errors, _warnings;
@@ -110,12 +117,26 @@ namespace Pie.GameUse
             private int _positionSamples;
 
             private void OnEnable() => Application.logMessageReceived += OnLog;
-            private void OnDisable() => Application.logMessageReceived -= OnLog;
+            private void OnDisable()
+            {
+                Application.logMessageReceived -= OnLog;
+                DisposeProfiler();
+            }
+
+            private void OnDestroy() => DisposeProfiler();
+
+            private void DisposeProfiler()
+            {
+                var p = _profiler;
+                _profiler = null;
+                p?.Dispose();
+            }
 
             private void Update()
             {
                 _frames[_frameCursor] = Mathf.Max(0f, Time.unscaledDeltaTime * 1000f);
                 _frameCursor = (_frameCursor + 1) % _frames.Length;
+                _profiler?.Sample();
 
                 double now = Time.unscaledTimeAsDouble;
                 if (now >= _nextMemorySampleTime)
@@ -200,11 +221,14 @@ namespace Pie.GameUse
                 _gc1Start = GC.CollectionCount(1);
                 _gc2Start = GC.CollectionCount(2);
                 _nextMemorySampleTime = Time.unscaledTimeAsDouble + MemorySampleIntervalSec;
+                if (_profiler == null) _profiler = new PieProfilerSession(null, 300);
+                else _profiler.Reset();
             }
 
             internal string Collect(int since)
             {
                 SampleMemory();
+                var prof = _profiler != null ? _profiler.Summarize() : default;
                 var p = new Payload
                 {
                     logCursor = _logCursor,
@@ -219,6 +243,17 @@ namespace Pie.GameUse
                     gcGen0Delta = Math.Max(0, GC.CollectionCount(0) - _gc0Start),
                     gcGen1Delta = Math.Max(0, GC.CollectionCount(1) - _gc1Start),
                     gcGen2Delta = Math.Max(0, GC.CollectionCount(2) - _gc2Start),
+                    profilerSamples = prof.SampleCount,
+                    mainThreadP50Ms = (float)prof.MainThreadP50Ms,
+                    mainThreadP95Ms = (float)prof.MainThreadP95Ms,
+                    mainThreadMaxMs = (float)prof.MainThreadMaxMs,
+                    gcAllocBytesTotal = prof.GcAllocBytesTotal,
+                    gcAllocBytesMaxFrame = prof.GcAllocBytesMaxFrame,
+                    gcAllocCountTotal = prof.GcAllocCountTotal,
+                    drawCallsAvg = (float)prof.DrawCallsAvg,
+                    drawCallsMax = prof.DrawCallsMax,
+                    setPassCallsMax = prof.SetPassCallsMax,
+                    trianglesMax = prof.TrianglesMax,
                     visualSamples = _visual.SampleCount,
                     maxMagentaRatio = _visual.MaxMagentaRatio,
                     maxBlackRatio = _visual.MaxBlackRatio,

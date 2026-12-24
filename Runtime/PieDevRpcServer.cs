@@ -17,6 +17,8 @@ namespace Pie
         private static readonly object SyncRoot = new object();
         private static int _port = PieUnityCapabilitiesConstants.DefaultPort;
         private static string _authToken = "";
+        private static volatile bool _remoteRpcEnabled;
+        private static volatile string _boundHost = "localhost";
         private static volatile bool _domainReloadPending;
         private const int ScriptRunPollIntervalMs = 25;
         private const int ScriptRunMainThreadTimeoutMs = 5000;
@@ -72,24 +74,37 @@ namespace Pie
                 if (_listener != null && _listener.IsListening)
                     return;
 
+                CancellationTokenSource cts = null;
                 try
                 {
-                    _cts?.Cancel();
-                    _listener?.Close();
+                    try { _cts?.Cancel(); } catch { }
+                    try { _cts?.Dispose(); } catch { }
+                    _cts = null;
+                    try { _listener?.Close(); } catch { }
+                    _listener = null;
                     if (string.IsNullOrWhiteSpace(_authToken))
                         _authToken = GenerateAuthToken();
 
-                    _cts = new CancellationTokenSource();
-                    _listener = StartListener();
+                    cts = new CancellationTokenSource();
+                    var token = cts.Token;
+                    var listener = StartListener();
+                    _cts = cts;
+                    _listener = listener;
                     _cachedHealthJson = null;
                     Volatile.Write(ref _lastHealthSnapshotUnixMs, 0);
                     PieDevRpcDispatcher.RegisterTickHook(RefreshCachedHealthSnapshotOnMainThread);
-                    _loopTask = Task.Run(() => AcceptLoop(_cts.Token));
+                    _loopTask = Task.Run(() => AcceptLoop(listener, token));
                     _domainReloadPending = false;
-                    PieDiagnostics.Info($"[PieDevRpcServer] Listening on http://localhost:{Port}/");
+                    PieDiagnostics.Info(_remoteRpcEnabled
+                        ? $"[PieDevRpcServer] Listening on http://{_boundHost}:{Port}/ (remote RPC opt-in enabled; X-Pie-Token required)"
+                        : $"[PieDevRpcServer] Listening on http://localhost:{Port}/");
                 }
                 catch (Exception ex)
                 {
+                    if (_cts != cts)
+                    {
+                        try { cts?.Dispose(); } catch { }
+                    }
                     PieDiagnostics.Warning($"[PieDevRpcServer] Failed to start: {ex.Message}");
                 }
             }
@@ -113,6 +128,7 @@ namespace Pie
         private static void StopInternal(string reason, bool preserveReloadPending, int waitMs, bool cancelSharedTransports)
         {
             Task loopTask = null;
+            CancellationTokenSource ctsToDispose = null;
             lock (SyncRoot)
             {
                 PieUnityCapabilitiesBootstrap.ShutdownAll();
@@ -126,6 +142,7 @@ namespace Pie
                 PieDevRpcDispatcher.RegisterTickHook(null);
 
                 _listener = null;
+                ctsToDispose = _cts;
                 _cts = null;
                 loopTask = _loopTask;
                 _loopTask = null;
@@ -145,6 +162,11 @@ namespace Pie
                 {
                     // Ignore shutdown races during domain reload.
                 }
+            }
+
+            if (ctsToDispose != null)
+            {
+                try { ctsToDispose.Dispose(); } catch { }
             }
         }
 
@@ -197,14 +219,14 @@ namespace Pie
             return BuildHealthJson(false, reason);
         }
 
-        private static async Task AcceptLoop(CancellationToken token)
+        private static async Task AcceptLoop(HttpListener listener, CancellationToken token)
         {
             while (!token.IsCancellationRequested)
             {
                 HttpListenerContext context = null;
                 try
                 {
-                    context = await _listener.GetContextAsync();
+                    context = await listener.GetContextAsync();
                 }
                 catch (Exception ex)
                 {
@@ -273,16 +295,18 @@ namespace Pie
                 var path = request.Url.AbsolutePath ?? "/";
                 if (string.Equals(path, "/health", StringComparison.Ordinal))
                 {
-                    // Serve /health from the cached main-thread snapshot without
-                    // enqueuing main-thread dispatcher work, so unauthenticated
-                    // health probes cannot starve or flood the Unity main thread.
+                    if (_remoteRpcEnabled && !IsAuthorized(request))
+                    {
+                        WriteJson(context.Response, 401, UnauthorizedJson);
+                        return;
+                    }
                     WriteJson(context.Response, 200, GetCachedHealthJson());
                     return;
                 }
 
                 if (!IsAuthorized(request))
                 {
-                    WriteJson(context.Response, 401, BuildEnvelope("rpc", path, false, "null", "RPC_UNAUTHORIZED: missing or invalid X-Pie-Token.", "RPC_UNAUTHORIZED"));
+                    WriteJson(context.Response, 401, UnauthorizedJson);
                     return;
                 }
 
@@ -324,9 +348,9 @@ namespace Pie
                     }
                     var toolName = Uri.UnescapeDataString(path.Substring("/tool/".Length));
                     var toolResponse = string.Equals(toolName, "unity_script_run", StringComparison.Ordinal)
-                        ? HandleScriptTaskTool("unity_script_run", argsJson => PieUnityCapabilitiesBootstrap.StartUnityScriptRun(argsJson), toolBody, _cts != null ? _cts.Token : CancellationToken.None)
+                        ? HandleScriptTaskTool("unity_script_run", argsJson => PieUnityCapabilitiesBootstrap.StartUnityScriptRun(argsJson), toolBody, serverToken)
                         : string.Equals(toolName, "game_use_run", StringComparison.Ordinal)
-                            ? HandleScriptTaskTool("game_use_run", argsJson => PieUnityCapabilitiesBootstrap.StartGameUseRun(argsJson), toolBody, _cts != null ? _cts.Token : CancellationToken.None)
+                            ? HandleScriptTaskTool("game_use_run", argsJson => PieUnityCapabilitiesBootstrap.StartGameUseRun(argsJson), toolBody, serverToken)
                             : PieDevRpcDispatcher.InvokeSync(() => BuildCapabilityEnvelope("tool", toolName, toolBody));
                     WriteJson(context.Response, 200, toolResponse);
                     return;
@@ -364,12 +388,12 @@ namespace Pie
             catch (InvalidOperationException ex) when (ex.Message != null && ex.Message.StartsWith("RPC_QUEUE_FULL", StringComparison.Ordinal))
             {
                 PieDiagnostics.Warning($"[PieDevRpcServer] {ex.Message}");
-                WriteJson(context.Response, 503, $"{{\"ok\":false,\"errorCode\":\"RPC_QUEUE_FULL\",\"error\":\"{EscapeJson(ex.Message)}\"}}");
+                TryWriteJson(context.Response, 503, $"{{\"ok\":false,\"errorCode\":\"RPC_QUEUE_FULL\",\"error\":\"{EscapeJson(ex.Message)}\"}}");
             }
             catch (Exception ex)
             {
                 PieDiagnostics.Error($"[PieDevRpcServer] Request handling failed: {ex.Message}");
-                WriteJson(context.Response, 500, $"{{\"ok\":false,\"error\":\"{EscapeJson(ex.Message)}\"}}");
+                TryWriteJson(context.Response, 500, $"{{\"ok\":false,\"error\":\"{EscapeJson(ex.Message)}\"}}");
             }
         }
 
@@ -401,6 +425,14 @@ namespace Pie
                 applicationIdentifier = PieUnityCapabilitiesBootstrap.ApplicationIdentifier ?? "",
                 mode = owner != null ? (owner.mode ?? "") : PieUnityCapabilityRegistry.Mode,
                 port = Port,
+                unityVersion = mainThreadResponsive ? (Application.unityVersion ?? "") : "",
+                platform = mainThreadResponsive ? Application.platform.ToString() : "",
+                scriptingBackend = GetScriptingBackendName(),
+                graphicsDeviceType = mainThreadResponsive ? SystemInfo.graphicsDeviceType.ToString() : "",
+                graphicsDeviceName = mainThreadResponsive ? (SystemInfo.graphicsDeviceName ?? "") : "",
+                colorSpace = mainThreadResponsive ? QualitySettings.activeColorSpace.ToString() : "",
+                isDebugBuild = mainThreadResponsive && Debug.isDebugBuild,
+                remoteRpcEnabled = _remoteRpcEnabled,
                 running = IsRunning,
                 ready = ready,
                 domainReloadPending = _domainReloadPending,
@@ -432,23 +464,19 @@ namespace Pie
             });
         }
 
-        private static bool IsPlayModeActive()
-        {
+        private static bool IsPlayModeActive() =>
 #if UNITY_EDITOR
-            return UnityEditor.EditorApplication.isPlaying;
+            UnityEditor.EditorApplication.isPlaying;
 #else
-            return Application.isPlaying;
+            Application.isPlaying;
 #endif
-        }
 
-        private static bool IsPlayingOrWillChangePlaymode()
-        {
+        private static bool IsPlayingOrWillChangePlaymode() =>
 #if UNITY_EDITOR
-            return UnityEditor.EditorApplication.isPlayingOrWillChangePlaymode;
+            UnityEditor.EditorApplication.isPlayingOrWillChangePlaymode;
 #else
-            return Application.isPlaying;
+            Application.isPlaying;
 #endif
-        }
 
         private static string BuildBridgeDiagnostic(bool bridgeReady, string bridgeLastError)
         {
@@ -482,32 +510,105 @@ namespace Pie
         private static int CountActive(System.Collections.Generic.IEnumerable<int> ids)
         {
             var count = 0;
-            if (ids == null)
-                return 0;
-            foreach (var _ in ids)
-                count++;
+            if (ids != null) foreach (var _ in ids) count++;
             return count;
+        }
+
+        private static string GetScriptingBackendName() =>
+#if ENABLE_IL2CPP
+            "IL2CPP";
+#else
+            "Mono";
+#endif
+
+        private const string UnauthorizedJson = "{\"ok\":false,\"errorCode\":\"RPC_UNAUTHORIZED\",\"error\":\"RPC_UNAUTHORIZED: missing or invalid X-Pie-Token.\"}";
+
+        private static string SanitizeRemoteBindHost(string raw)
+        {
+            var val = (raw ?? "").Trim();
+            if (string.IsNullOrEmpty(val) || val[0] == '-') return "";
+            for (var i = 0; i < val.Length; i++)
+            {
+                var c = val[i];
+                if (c <= 0x20 || c == '/' || c == '\\' || c == '?' || c == '#' || c == '@') return "";
+            }
+            return val;
+        }
+
+        private static string ResolveRemoteBindHost()
+        {
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if !UNITY_EDITOR
+            if (!Debug.isDebugBuild) return "";
+#endif
+            try
+            {
+                var args = Environment.GetCommandLineArgs();
+                for (var i = 0; i < args.Length - 1; i++)
+                    if (string.Equals(args[i], "-pieRpcBindHost", StringComparison.OrdinalIgnoreCase))
+                        return SanitizeRemoteBindHost(args[i + 1]);
+            }
+            catch { }
+            try
+            {
+                var allow = (Environment.GetEnvironmentVariable("PIE_UNITY_RPC_ALLOW_REMOTE") ?? "").Trim();
+                if (allow == "1" || string.Equals(allow, "true", StringComparison.OrdinalIgnoreCase))
+                {
+                    var envHost = Environment.GetEnvironmentVariable("PIE_UNITY_RPC_BIND_HOST");
+                    return SanitizeRemoteBindHost(string.IsNullOrWhiteSpace(envHost) ? "+" : envHost);
+                }
+            }
+            catch { }
+#endif
+            return "";
+        }
+
+        private static bool TryStartPortRange(string remoteHost, out HttpListener started, out int boundPort)
+        {
+            var isRemote = !string.IsNullOrEmpty(remoteHost);
+            var isWildcard = isRemote && (remoteHost == "+" || remoteHost == "*" || remoteHost == "0.0.0.0" || remoteHost == "[::]" || string.Equals(remoteHost, "[::1]", StringComparison.OrdinalIgnoreCase));
+            for (var port = PieUnityCapabilitiesConstants.DefaultPort; port <= PieUnityCapabilitiesConstants.MaxPort; port++)
+            {
+                HttpListener listener = null;
+                try
+                {
+                    listener = new HttpListener();
+                    if (isRemote) listener.Prefixes.Add($"http://{remoteHost}:{port}/");
+                    if (!isRemote || !isWildcard)
+                    {
+                        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+                        listener.Prefixes.Add($"http://localhost:{port}/");
+                    }
+                    listener.Start();
+                    started = listener;
+                    boundPort = port;
+                    return true;
+                }
+                catch { try { listener?.Close(); } catch { } }
+            }
+            started = null;
+            boundPort = PieUnityCapabilitiesConstants.DefaultPort;
+            return false;
         }
 
         private static HttpListener StartListener()
         {
-            for (var port = PieUnityCapabilitiesConstants.DefaultPort; port <= PieUnityCapabilitiesConstants.MaxPort; port++)
+            var remoteHost = ResolveRemoteBindHost();
+            var wantRemote = !string.IsNullOrEmpty(remoteHost)
+                && !string.Equals(remoteHost, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(remoteHost, "localhost", StringComparison.OrdinalIgnoreCase);
+            if (wantRemote && TryStartPortRange(remoteHost, out var remoteListener, out var remotePort))
             {
-                try
-                {
-                    var listener = new HttpListener();
-                    listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-                    listener.Prefixes.Add($"http://localhost:{port}/");
-                    listener.Start();
-                    _port = port;
-                    return listener;
-                }
-                catch
-                {
-                    // Try next port.
-                }
+                _port = remotePort; _boundHost = remoteHost; _remoteRpcEnabled = true;
+                return remoteListener;
             }
-
+            if (wantRemote)
+                PieDiagnostics.Warning($"[PieDevRpcServer] Remote bind '{remoteHost}' unavailable across {PieUnityCapabilitiesConstants.DefaultPort}-{PieUnityCapabilitiesConstants.MaxPort}; falling back to loopback.");
+            if (TryStartPortRange("", out var localListener, out var localPort))
+            {
+                _port = localPort; _boundHost = "localhost"; _remoteRpcEnabled = false;
+                return localListener;
+            }
             throw new InvalidOperationException($"No available port in {PieUnityCapabilitiesConstants.DefaultPort}-{PieUnityCapabilitiesConstants.MaxPort}");
         }
 
@@ -797,14 +898,7 @@ namespace Pie
 
         private static string GetSafeAvailabilityNoticeJson()
         {
-            try
-            {
-                return PieUnityAvailability.GetAvailabilityNoticeJson();
-            }
-            catch
-            {
-                return "";
-            }
+            try { return PieUnityAvailability.GetAvailabilityNoticeJson(); } catch { return ""; }
         }
 
         private static System.Collections.Generic.Dictionary<string, string> ParseQueryString(string query)
@@ -840,28 +934,53 @@ namespace Pie
             output.Write(bytes, 0, bytes.Length);
         }
 
+        private static void TryWriteJson(HttpListenerResponse response, int statusCode, string json)
+        {
+            try { WriteJson(response, statusCode, json); }
+            catch { try { response.Abort(); } catch { } }
+        }
+
         private static string EscapeJson(string value)
         {
-            return (value ?? "")
-                .Replace("\\", "\\\\")
-                .Replace("\"", "\\\"")
-                .Replace("\n", "\\n")
-                .Replace("\r", "\\r")
-                .Replace("\t", "\\t");
+            if (string.IsNullOrEmpty(value))
+                return "";
+
+            var sb = new StringBuilder(value.Length + 16);
+            for (var i = 0; i < value.Length; i++)
+            {
+                var c = value[i];
+                switch (c)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '"': sb.Append("\\\""); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 0x20)
+                            sb.Append("\\u").Append(((int)c).ToString("x4"));
+                        else
+                            sb.Append(c);
+                        break;
+                }
+            }
+            return sb.ToString();
         }
 
         private static bool IsAuthorized(HttpListenerRequest request)
         {
             var expected = AuthToken;
             var actual = request.Headers["X-Pie-Token"] ?? "";
-            return !string.IsNullOrWhiteSpace(expected)
-                && string.Equals(actual, expected, StringComparison.Ordinal);
+            if (string.IsNullOrWhiteSpace(expected)) return false;
+            var diff = actual.Length ^ expected.Length;
+            for (var i = 0; i < expected.Length; i++)
+                diff |= expected[i] ^ (i < actual.Length ? actual[i] : 0);
+            return diff == 0;
         }
 
-        private static string GenerateAuthToken()
-        {
-            return Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
-        }
+        private static string GenerateAuthToken() => Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
     }
 }
 

@@ -679,59 +679,27 @@ namespace Pie.GameUse
 
         private static GameObject InvokeExecuteHierarchy(GameObject target, object pointerData, string handlerPropertyName)
         {
-            var handlerProp = Ugui.ExecuteEventsType.GetProperty(handlerPropertyName, BindingFlags.Public | BindingFlags.Static);
-            if (handlerProp == null) return null;
-            object handlerDelegate = handlerProp.GetValue(null);
-            if (handlerDelegate == null) return null;
-            var handlerInterfaceType = handlerDelegate.GetType().GetGenericArguments()[0];
-            var methods = Ugui.ExecuteEventsType.GetMethods(BindingFlags.Public | BindingFlags.Static);
-            for (int i = 0; i < methods.Length; i++)
-            {
-                var m = methods[i];
-                if (m.Name != "ExecuteHierarchy" || !m.IsGenericMethodDefinition) continue;
-                if (m.GetParameters().Length != 3) continue;
-                return m.MakeGenericMethod(handlerInterfaceType).Invoke(null, new[] { target, pointerData, handlerDelegate }) as GameObject;
-            }
-            return null;
+            if (target == null) return null;
+            var entry = Ugui.GetExecuteEventEntry(handlerPropertyName);
+            if (entry == null || entry.ExecuteHierarchyMethod == null) return null;
+            return entry.ExecuteHierarchyMethod.Invoke(null, new[] { target, pointerData, entry.HandlerDelegate }) as GameObject;
         }
 
         private static bool InvokeExecute(GameObject target, object pointerData, string handlerPropertyName)
         {
             if (target == null) return false;
-            var handlerProp = Ugui.ExecuteEventsType.GetProperty(handlerPropertyName, BindingFlags.Public | BindingFlags.Static);
-            if (handlerProp == null) return false;
-            object handlerDelegate = handlerProp.GetValue(null);
-            if (handlerDelegate == null) return false;
-            var handlerInterfaceType = handlerDelegate.GetType().GetGenericArguments()[0];
-            var methods = Ugui.ExecuteEventsType.GetMethods(BindingFlags.Public | BindingFlags.Static);
-            for (int i = 0; i < methods.Length; i++)
-            {
-                var m = methods[i];
-                if (m.Name != "Execute" || !m.IsGenericMethodDefinition) continue;
-                if (m.GetParameters().Length != 3) continue;
-                var res = m.MakeGenericMethod(handlerInterfaceType).Invoke(null, new[] { target, pointerData, handlerDelegate });
-                return res is bool executed && executed;
-            }
-            return false;
+            var entry = Ugui.GetExecuteEventEntry(handlerPropertyName);
+            if (entry == null || entry.ExecuteMethod == null) return false;
+            var res = entry.ExecuteMethod.Invoke(null, new[] { target, pointerData, entry.HandlerDelegate });
+            return res is bool executed && executed;
         }
 
         private static GameObject InvokeGetEventHandler(GameObject target, string handlerPropertyName)
         {
             if (target == null) return null;
-            var handlerProp = Ugui.ExecuteEventsType.GetProperty(handlerPropertyName, BindingFlags.Public | BindingFlags.Static);
-            if (handlerProp == null) return null;
-            object handlerDelegate = handlerProp.GetValue(null);
-            if (handlerDelegate == null) return null;
-            var handlerInterfaceType = handlerDelegate.GetType().GetGenericArguments()[0];
-            var methods = Ugui.ExecuteEventsType.GetMethods(BindingFlags.Public | BindingFlags.Static);
-            for (int i = 0; i < methods.Length; i++)
-            {
-                var m = methods[i];
-                if (m.Name != "GetEventHandler" || !m.IsGenericMethodDefinition) continue;
-                if (m.GetParameters().Length != 1) continue;
-                return m.MakeGenericMethod(handlerInterfaceType).Invoke(null, new object[] { target }) as GameObject;
-            }
-            return null;
+            var entry = Ugui.GetExecuteEventEntry(handlerPropertyName);
+            if (entry == null || entry.GetEventHandlerMethod == null) return null;
+            return entry.GetEventHandlerMethod.Invoke(null, new object[] { target }) as GameObject;
         }
     }
 }

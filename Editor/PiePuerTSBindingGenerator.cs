@@ -34,6 +34,8 @@ namespace Pie.Editor
     public static partial class PiePuerTSBindingGenerator
     {
         public const string DisableOptimizationDefine = "PUERTS_DISABLE_IL2CPP_OPTIMIZATION";
+        public const string InputSystemDefine = "ENABLE_INPUT_SYSTEM";
+        public const string InputSystemPackageName = "com.unity.inputsystem";
         public const string StampFileName = "pie-puerts-stamp.json";
         public const string RegisterInfoFileName = "RegisterInfo_Gen.cs";
 
@@ -482,6 +484,127 @@ namespace Pie.Editor
                 throw new InvalidOperationException("[Pie] Remove external native-output defines and recompile before generation.");
             if (!IsUnder(GetOutputDirectory(), Application.dataPath))
                 throw new InvalidOperationException("[Pie] CodeOutputDirectory must be a dedicated directory inside Assets (normally Assets/Gen), not an external directory or Assets itself.");
+            EnsureInputSystemDefinesConsistent();
+        }
+
+        internal static bool TryReadActiveInputHandler(string projectSettingsPath, out int activeInputHandler)
+        {
+            activeInputHandler = -1;
+            if (string.IsNullOrEmpty(projectSettingsPath) || !File.Exists(projectSettingsPath))
+                return false;
+            try
+            {
+                using (var reader = new StreamReader(projectSettingsPath, Encoding.UTF8))
+                {
+                    string line;
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        var trimmed = line.Trim();
+                        const string Prefix = "activeInputHandler:";
+                        if (!trimmed.StartsWith(Prefix, StringComparison.Ordinal)) continue;
+                        var raw = trimmed.Substring(Prefix.Length).Trim();
+                        if (int.TryParse(raw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsed))
+                        {
+                            activeInputHandler = parsed;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+            catch
+            {
+                // Binary ProjectSettings.asset or unreadable file falls back to cross-assembly check.
+            }
+            return false;
+        }
+
+        internal static string[] FindMissingInputSystemDefineAssemblies()
+        {
+            var editorAssemblies = CompilationPipeline.GetAssemblies(AssembliesType.Editor) ?? Array.Empty<UnityEditor.Compilation.Assembly>();
+            var playerAssemblies = CompilationPipeline.GetAssemblies(AssembliesType.Player) ?? Array.Empty<UnityEditor.Compilation.Assembly>();
+            if (playerAssemblies.Length == 0)
+                return Array.Empty<string>();
+
+            bool packageInstalled = false;
+            foreach (var package in UnityEditor.PackageManager.PackageInfo.GetAllRegisteredPackages())
+            {
+                if (package != null && string.Equals(package.name, InputSystemPackageName, StringComparison.Ordinal))
+                {
+                    packageInstalled = true;
+                    break;
+                }
+            }
+
+            bool inputSystemExpected = false;
+            if (packageInstalled
+                && TryReadActiveInputHandler("ProjectSettings/ProjectSettings.asset", out int handler)
+                && (handler == 1 || handler == 2))
+            {
+                inputSystemExpected = true;
+            }
+            else
+            {
+                foreach (var asm in editorAssemblies)
+                    if (AssemblyHasDefine(asm, InputSystemDefine)) { inputSystemExpected = true; break; }
+                if (!inputSystemExpected)
+                {
+                    foreach (var asm in playerAssemblies)
+                        if (AssemblyHasDefine(asm, InputSystemDefine)) { inputSystemExpected = true; break; }
+                }
+            }
+
+            if (!inputSystemExpected)
+                return Array.Empty<string>();
+
+            var missing = new List<string>();
+            foreach (var asm in playerAssemblies)
+            {
+                if (asm == null || string.IsNullOrEmpty(asm.name)) continue;
+                if (!RequiresInputSystemDefine(asm)) continue;
+                if (!AssemblyHasDefine(asm, InputSystemDefine))
+                    missing.Add(asm.name);
+            }
+            missing.Sort(StringComparer.Ordinal);
+            return missing.ToArray();
+        }
+
+        private static bool AssemblyHasDefine(UnityEditor.Compilation.Assembly asm, string define)
+        {
+            if (asm == null || asm.defines == null) return false;
+            for (int i = 0; i < asm.defines.Length; i++)
+                if (string.Equals(asm.defines[i], define, StringComparison.Ordinal))
+                    return true;
+            return false;
+        }
+
+        private static bool RequiresInputSystemDefine(UnityEditor.Compilation.Assembly asm)
+        {
+            if (string.Equals(asm.name, "Assembly-CSharp", StringComparison.Ordinal)
+                || string.Equals(asm.name, "Pie.Runtime", StringComparison.Ordinal))
+                return true;
+            if (asm.compiledAssemblyReferences != null)
+            {
+                for (int i = 0; i < asm.compiledAssemblyReferences.Length; i++)
+                {
+                    var reference = asm.compiledAssemblyReferences[i];
+                    if (!string.IsNullOrEmpty(reference)
+                        && string.Equals(Path.GetFileName(reference), "Unity.InputSystem.dll", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        public static void EnsureInputSystemDefinesConsistent()
+        {
+            var missing = FindMissingInputSystemDefineAssemblies();
+            if (missing.Length == 0) return;
+            throw new InvalidOperationException(
+                "[Pie] Detected ENABLE_INPUT_SYSTEM define loss in Player assemblies: "
+                + string.Join(", ", missing)
+                + ". Unity can drop package defines when switching between Editor and batchmode -buildTarget. "
+                + "Force a clean script recompile (e.g. touch a .cs file in the affected assembly or run CompilationPipeline.RequestScriptCompilation / reopen Unity with -buildTarget) before generating bindings or building.");
         }
 
         // ── optimization define rule ────────────────────────────────────

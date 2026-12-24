@@ -75,6 +75,8 @@ namespace Pie.GameUse
             if (ensuringGamepad) throw new InvalidOperationException("Re-entrant EnsureGamepad call");
             ensuringGamepad = true;
             Gamepad added = null;
+            int prevPairings = pairings.Count;
+            int prevDisabled = disabled.Count;
             try
             {
                 originalGamepad = UnityEngine.InputSystem.Gamepad.current;
@@ -100,6 +102,10 @@ namespace Pie.GameUse
                     if (ReferenceEquals(Gamepad, added)) Gamepad = null;
                     if (added.added) { try { InputSystem.RemoveDevice(added); } catch { /* best-effort rollback */ } }
                 }
+                if (!retired)
+                {
+                    RollbackSideEffects(prevPairings, prevDisabled, originalGamepad);
+                }
                 throw;
             }
             finally
@@ -114,6 +120,8 @@ namespace Pie.GameUse
             if (ensuringTouchscreen) throw new InvalidOperationException("Re-entrant EnsureTouchscreen call");
             ensuringTouchscreen = true;
             Touchscreen added = null;
+            int prevPairings = pairings.Count;
+            int prevDisabled = disabled.Count;
             try
             {
                 originalTouchscreen = UnityEngine.InputSystem.Touchscreen.current;
@@ -139,11 +147,47 @@ namespace Pie.GameUse
                     if (ReferenceEquals(Touchscreen, added)) Touchscreen = null;
                     if (added.added) { try { InputSystem.RemoveDevice(added); } catch { /* best-effort rollback */ } }
                 }
+                if (!retired)
+                {
+                    RollbackSideEffects(prevPairings, prevDisabled, originalTouchscreen);
+                }
                 throw;
             }
             finally
             {
                 ensuringTouchscreen = false;
+            }
+        }
+        private void RollbackSideEffects(int prevPairings, int prevDisabled, InputDevice originalDevice)
+        {
+            for (int i = pairings.Count - 1; i >= prevPairings; i--)
+            {
+                var pairing = pairings[i];
+                pairings.RemoveAt(i);
+                try
+                {
+                    if (!pairing.device.added) continue;
+                    foreach (var user in InputUser.all)
+                    {
+                        if (user.id == pairing.user)
+                        {
+                            InputUser.PerformPairingWithDevice(pairing.device, user);
+                            break;
+                        }
+                    }
+                }
+                catch { /* best-effort rollback */ }
+            }
+            for (int i = disabled.Count - 1; i >= prevDisabled; i--)
+            {
+                var device = disabled[i];
+                disabled.RemoveAt(i);
+                try { if (device.added) InputSystem.EnableDevice(device); }
+                catch { /* best-effort rollback */ }
+            }
+            if (originalDevice != null && originalDevice.added && originalDevice.enabled)
+            {
+                try { originalDevice.MakeCurrent(); } catch { /* best-effort rollback */ }
             }
         }
         private void PairDeviceWithUsers(InputDevice originalDevice, InputDevice replacement)

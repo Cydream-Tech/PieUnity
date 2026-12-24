@@ -26,6 +26,7 @@ namespace Pie
             internal string ErrorDetail = "";
             internal string CloseReason = "";
             internal bool Started, Stopped;
+            internal int RefCount = 1;
             internal long LastReceiveTicks = DateTime.UtcNow.Ticks;
             internal readonly CancellationToken Token;
             internal Connection() { Token = Cancel.Token; }
@@ -58,6 +59,7 @@ namespace Pie
         {
             var c = Connections[id];
             lock (c.Sync) { if (c.Started) throw new InvalidOperationException("Already started."); c.Started = true; }
+            Interlocked.Increment(ref c.RefCount);
             _ = Run(c);
         }
         private static async Task Run(Connection c)
@@ -113,6 +115,7 @@ namespace Pie
             finally
             {
                 Stop(c);
+                ReleaseRef(c);
             }
         }
         private static string ClipDiagnostic(string raw)
@@ -144,7 +147,18 @@ namespace Pie
         private static void Stop(Connection c)
         {
             lock (c.Sync) { if (c.Stopped) return; c.Stopped = true; c.State = 3; }
-            try { c.Cancel.Cancel(); } finally { c.Cancel.Dispose(); c.Socket.Abort(); c.Socket.Dispose(); }
+            try { c.Cancel.Cancel(); } catch { }
+            try { c.Socket.Abort(); } catch { }
+            try { c.Socket.Dispose(); } catch { }
+            ReleaseRef(c);
+        }
+        private static void ReleaseRef(Connection c)
+        {
+            if (Interlocked.Decrement(ref c.RefCount) == 0)
+            {
+                try { c.Cancel.Dispose(); } catch { }
+                try { c.SendGate.Dispose(); } catch { }
+            }
         }
         public static int GetState(int id) { return Connections.TryGetValue(id, out var c) ? Volatile.Read(ref c.State) : 3; }
         public static string GetErrorKind(int id) { return Connections.TryGetValue(id, out var c) ? c.Error : "closed"; }
@@ -171,6 +185,7 @@ namespace Pie
                     throw new InvalidOperationException("WebSocket outgoing buffer exceeded.");
                 c.SendBytes += bytes.Length; c.SendCount++; sendId = ++c.NextSend; c.Sends[sendId] = 0;
             }
+            Interlocked.Increment(ref c.RefCount);
             _ = SendAsync(c, sendId, bytes); return sendId;
         }
         private static async Task SendAsync(Connection c, int id, byte[] bytes)
@@ -183,7 +198,7 @@ namespace Pie
                 c.Sends[id] = 1;
             }
             catch (Exception ex) { c.Sends[id] = -1; Fail(c, c.Token.IsCancellationRequested ? "aborted" : "protocol", FormatExceptionDetail(ex)); }
-            finally { if (entered) c.SendGate.Release(); lock (c.Sync) { c.SendBytes -= bytes.Length; c.SendCount--; } }
+            finally { if (entered) c.SendGate.Release(); lock (c.Sync) { c.SendBytes -= bytes.Length; c.SendCount--; } ReleaseRef(c); }
         }
         // Completed send entries are consumed once, preventing per-connection growth.
         public static int PollSend(int id, int sendId)
@@ -196,21 +211,29 @@ namespace Pie
         {
             if (!Connections.TryGetValue(id, out var c)) return;
             lock (c.Sync) { if (c.State >= 2) return; if (c.State == 0) { Fail(c, "aborted"); return; } c.State = 2; }
+            Interlocked.Increment(ref c.RefCount);
             _ = CloseAsync(c);
         }
         private static async Task CloseAsync(Connection c)
         {
-            using (var deadline = new CancellationTokenSource(1000))
+            try
             {
-                bool entered = false;
-                try
+                using (var deadline = new CancellationTokenSource(1000))
                 {
-                    await c.SendGate.WaitAsync(deadline.Token).ConfigureAwait(false); entered = true;
-                    await c.Socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", deadline.Token).ConfigureAwait(false);
-                    while (Volatile.Read(ref c.State) != 3) await Task.Delay(10, deadline.Token).ConfigureAwait(false);
+                    bool entered = false;
+                    try
+                    {
+                        await c.SendGate.WaitAsync(deadline.Token).ConfigureAwait(false); entered = true;
+                        await c.Socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", deadline.Token).ConfigureAwait(false);
+                        while (Volatile.Read(ref c.State) != 3) await Task.Delay(10, deadline.Token).ConfigureAwait(false);
+                    }
+                    catch { }
+                    finally { if (entered) c.SendGate.Release(); Stop(c); }
                 }
-                catch { }
-                finally { if (entered) c.SendGate.Release(); Stop(c); }
+            }
+            finally
+            {
+                ReleaseRef(c);
             }
         }
         public static void Release(int id)

@@ -1,9 +1,12 @@
 #if PIE_UNITY_SPLIT_SOURCES
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace Pie
@@ -11,6 +14,10 @@ namespace Pie
     public static class PieUnityInstanceRegistry
     {
         private static readonly object FileSyncRoot = new object();
+        private static readonly ConcurrentDictionary<string, long> ActiveRegistrationEpochs =
+            new ConcurrentDictionary<string, long>(StringComparer.Ordinal);
+        private static long _registrationEpoch;
+        private static int _heartbeatWriteInFlight;
         private const int IoRetryCount = 5;
         private const int IoRetryDelayMs = 25;
 
@@ -18,26 +25,14 @@ namespace Pie
         {
             try
             {
+                var epoch = Interlocked.Increment(ref _registrationEpoch);
+                if (!string.IsNullOrWhiteSpace(instanceId))
+                    ActiveRegistrationEpochs[instanceId] = epoch;
+                var instance = BuildInstanceRecord(instanceId, projectPath, projectName, mode, port, token, productName, applicationIdentifier);
+                var json = JsonUtility.ToJson(instance, true);
                 lock (FileSyncRoot)
                 {
-                    var pid = System.Diagnostics.Process.GetCurrentProcess().Id;
-                    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                    WriteInstanceFile(new PieUnityInstance
-                    {
-                        instanceId = instanceId,
-                        projectPath = projectPath,
-                        projectName = projectName,
-                        displayName = string.IsNullOrWhiteSpace(productName) ? projectName : productName,
-                        productName = productName,
-                        applicationIdentifier = applicationIdentifier,
-                        mode = mode,
-                        port = port,
-                        token = token,
-                        pid = pid,
-                        lastSeenUnix = now,
-                        version = PieUnityCapabilitiesConstants.Version,
-                        packageVersion = PieUnityCapabilitiesConstants.Version,
-                    });
+                    WriteInstanceFile(instance, json);
                 }
             }
             catch (Exception ex)
@@ -46,10 +41,81 @@ namespace Pie
             }
         }
 
+        public static void RegisterHeartbeatAsync(string instanceId, string projectPath, string projectName, string mode, int port, string token, string productName = "", string applicationIdentifier = "")
+        {
+            if (string.IsNullOrWhiteSpace(instanceId))
+                return;
+            if (!ActiveRegistrationEpochs.TryGetValue(instanceId, out var epoch))
+            {
+                epoch = Interlocked.Increment(ref _registrationEpoch);
+                ActiveRegistrationEpochs[instanceId] = epoch;
+            }
+            if (Interlocked.CompareExchange(ref _heartbeatWriteInFlight, 1, 0) != 0)
+                return;
+
+            PieUnityInstance instance;
+            string json;
+            try
+            {
+                instance = BuildInstanceRecord(instanceId, projectPath, projectName, mode, port, token, productName, applicationIdentifier);
+                json = JsonUtility.ToJson(instance, true);
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _heartbeatWriteInFlight, 0);
+                return;
+            }
+
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    lock (FileSyncRoot)
+                    {
+                        if (!ActiveRegistrationEpochs.TryGetValue(instanceId, out var currentEpoch) || currentEpoch != epoch)
+                            return;
+                        WriteInstanceFile(instance, json);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    PieDiagnostics.Verbose($"[PieUnityInstanceRegistry] Heartbeat register failed: {ex.Message}");
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _heartbeatWriteInFlight, 0);
+                }
+            });
+        }
+
+        private static PieUnityInstance BuildInstanceRecord(string instanceId, string projectPath, string projectName, string mode, int port, string token, string productName, string applicationIdentifier)
+        {
+            var pid = System.Diagnostics.Process.GetCurrentProcess().Id;
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            return new PieUnityInstance
+            {
+                instanceId = instanceId,
+                projectPath = projectPath,
+                projectName = projectName,
+                displayName = string.IsNullOrWhiteSpace(productName) ? projectName : productName,
+                productName = productName,
+                applicationIdentifier = applicationIdentifier,
+                mode = mode,
+                port = port,
+                token = token,
+                pid = pid,
+                lastSeenUnix = now,
+                version = PieUnityCapabilitiesConstants.Version,
+                packageVersion = PieUnityCapabilitiesConstants.Version,
+            };
+        }
+
         public static void Unregister(string instanceId)
         {
             try
             {
+                if (!string.IsNullOrWhiteSpace(instanceId))
+                    ActiveRegistrationEpochs.TryRemove(instanceId, out _);
                 lock (FileSyncRoot)
                 {
                     TryDeleteInstanceFile(instanceId);
@@ -446,7 +512,23 @@ namespace Pie
             throw new PlatformNotSupportedException("Cannot enforce user-private permissions for Unity RPC instance file on this platform.");
         }
 
-        private static void WriteInstanceFile(PieUnityInstance instance)
+        private static bool IsOnMainThread()
+        {
+            var mainId = PieDevRpcDispatcher.MainThreadId;
+            return mainId > 0 && Thread.CurrentThread.ManagedThreadId == mainId;
+        }
+
+        private static bool WaitForRetryIfAllowed(int attempt)
+        {
+            if (attempt + 1 >= IoRetryCount)
+                return false;
+            if (IsOnMainThread())
+                return false;
+            Thread.Sleep(IoRetryDelayMs * (attempt + 1));
+            return true;
+        }
+
+        private static void WriteInstanceFile(PieUnityInstance instance, string preSerializedJson = null)
         {
             if (!IsValidIdentity(instance))
                 throw new InvalidOperationException("Cannot register a Unity instance without a valid identity.");
@@ -454,7 +536,7 @@ namespace Pie
             EnsurePrivateDirectory(PieUnityCapabilitiesConstants.InstancesDirectory);
             var targetPath = BuildInstanceFilePath(instance);
             AssertNotReparsePoint(targetPath, "file");
-            var json = JsonUtility.ToJson(instance, true);
+            var json = preSerializedJson ?? JsonUtility.ToJson(instance, true);
             var tempPath = targetPath + "." + System.Diagnostics.Process.GetCurrentProcess().Id + "." + Guid.NewGuid().ToString("N") + ".tmp";
 
             Exception lastError = null;
@@ -538,7 +620,8 @@ namespace Pie
                         // Ignore temp cleanup failures.
                     }
 
-                    System.Threading.Thread.Sleep(IoRetryDelayMs * (attempt + 1));
+                    if (!WaitForRetryIfAllowed(attempt))
+                        break;
                 }
             }
 
@@ -562,7 +645,8 @@ namespace Pie
                 }
                 catch (IOException)
                 {
-                    System.Threading.Thread.Sleep(IoRetryDelayMs * (attempt + 1));
+                    if (!WaitForRetryIfAllowed(attempt))
+                        break;
                 }
                 catch
                 {
@@ -641,11 +725,13 @@ namespace Pie
                 }
                 catch (IOException)
                 {
-                    System.Threading.Thread.Sleep(IoRetryDelayMs * (attempt + 1));
+                    if (!WaitForRetryIfAllowed(attempt))
+                        break;
                 }
                 catch (UnauthorizedAccessException)
                 {
-                    System.Threading.Thread.Sleep(IoRetryDelayMs * (attempt + 1));
+                    if (!WaitForRetryIfAllowed(attempt))
+                        break;
                 }
                 catch
                 {

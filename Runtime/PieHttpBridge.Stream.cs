@@ -1,16 +1,13 @@
 // Runtime/PieHttpBridge.Stream.cs
-// Partial of PieHttpBridge: SSE polling/cancellation lifecycle, native socket
-// and UnityWebRequest streaming pipelines, and line-buffer framing.
+// Partial of PieHttpBridge: SSE polling/cancellation lifecycle,
+// UnityWebRequest streaming pipeline, and line-buffer framing.
 
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Net.Security;
-using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -40,7 +37,8 @@ namespace Pie
             if (state.IsComplete)
             {
                 // Stream finished, no more lines
-                _requests.TryRemove(requestId, out _);
+                if (_requests.TryRemove(requestId, out var removed))
+                    removed.ReleaseCts();
                 return null;
             }
 
@@ -54,6 +52,7 @@ namespace Pie
             if (_requests.TryRemove(requestId, out var state))
             {
                 CancelState(state);
+                state.ReleaseCts();
             }
         }
 
@@ -71,6 +70,7 @@ namespace Pie
                     if (state.WorkerTask != null)
                         workerTasks.Add(state.WorkerTask);
                     CancelState(state);
+                    state.ReleaseCts();
                 }
             }
 
@@ -105,8 +105,6 @@ namespace Pie
             // terminal path (cancel, failure, completion) so no worker hangs.
             state.FlowGate.Release();
             try { state.NativeRequest?.Abort(); } catch { }
-            try { state.NativeStream?.Dispose(); } catch { }
-            try { state.NativeTcpClient?.Close(); } catch { }
             try { state.ManagedStream?.Dispose(); } catch { }
             try { state.ManagedResponse?.Dispose(); } catch { }
         }
@@ -238,7 +236,8 @@ namespace Pie
             if (_requests.TryGetValue(requestId, out var state))
             {
                 state.TerminalPushed = true;
-                _requests.TryRemove(requestId, out _);
+                if (_requests.TryRemove(requestId, out var removed))
+                    removed.ReleaseCts();
             }
         }
 
@@ -268,76 +267,6 @@ namespace Pie
             client.DefaultRequestHeaders.Accept.Add(
                 new MediaTypeWithQualityHeaderValue("application/json"));
             return client;
-        }
-
-        private static async Task RunNativeSocketRequestAsync(
-            RequestState state,
-            string method,
-            string url,
-            string body,
-            string bearerToken,
-            string headersJson)
-        {
-            var normalizedMethod = string.IsNullOrWhiteSpace(method) ? "POST" : method.ToUpperInvariant();
-            var parsedHeaders = ParseHeaders(headersJson);
-
-            try
-            {
-                var uri = new Uri(url);
-                var port = uri.Port > 0 ? uri.Port : (string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) ? 443 : 80);
-                var client = new TcpClient();
-                state.NativeTcpClient = client;
-                client.NoDelay = true;
-                await client.ConnectAsync(uri.Host, port);
-
-                Stream stream = client.GetStream();
-                if (string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
-                {
-                    var sslStream = new SslStream(stream, false, (_, _, _, _) => true);
-                    sslStream.AuthenticateAsClient(uri.Host);
-                    stream = sslStream;
-                }
-
-                state.NativeStream = stream;
-                await WriteHttpRequestAsync(stream, uri, normalizedMethod, body, bearerToken, parsedHeaders, state.Cts.Token);
-                await ReadHttpResponseAsync(stream, state, state.Cts.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                if (state.StatusCode < 0)
-                    state.StatusCode = 499;
-                state.Error = "Request cancelled";
-                PieDiagnostics.Verbose("[PieHttpBridge] Native socket request cancelled");
-            }
-            catch (ObjectDisposedException)
-            {
-                if (state.StatusCode < 0)
-                    state.StatusCode = 0;
-                state.Error = "Request disposed";
-                PieDiagnostics.Verbose("[PieHttpBridge] Native socket request disposed");
-            }
-            catch (Exception ex)
-            {
-                if (state.StatusCode < 0)
-                    state.StatusCode = 0;
-                state.Error = ex.Message;
-                PieDiagnostics.Error($"[PieHttpBridge] Native socket request error: {normalizedMethod} {url} failed: {ex.Message}");
-            }
-            finally
-            {
-                // The tail flush may hit the single-line cap after the catch
-                // already recorded an overflow failure: swallow it so the
-                // finally still completes the request instead of throwing out
-                // of a finally (this path is currently unreachable from JS —
-                // kept as a guard should the native socket path return).
-                try { FlushByteLineBuffer(state); } catch { }
-                state.IsComplete = true;
-                state.FlowGate.Release();
-                try { state.NativeStream?.Dispose(); } catch { }
-                try { state.NativeTcpClient?.Close(); } catch { }
-                state.NativeStream = null;
-                state.NativeTcpClient = null;
-            }
         }
 
         private static async Task RunRequestAsync(
@@ -394,306 +323,7 @@ namespace Pie
                         $"[PieHttpBridge] Complete managed request [{state.Id}] {normalizedMethod} {safeUrl} status={state.StatusCode} durationMs={elapsedMs} estimatedBytes={state.ReceivedBytes} outcome={outcome}");
                 }
                 catch { }
-            }
-        }
-
-        private static async Task WriteHttpRequestAsync(
-            Stream stream,
-            Uri uri,
-            string method,
-            string body,
-            string bearerToken,
-            Dictionary<string, string> parsedHeaders,
-            CancellationToken cancellationToken)
-        {
-            var path = string.IsNullOrEmpty(uri.PathAndQuery) ? "/" : uri.PathAndQuery;
-            var payload = !string.IsNullOrEmpty(body) && !string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
-                ? Encoding.UTF8.GetBytes(body)
-                : null;
-
-            var request = new StringBuilder();
-            request.Append(method).Append(' ').Append(path).Append(" HTTP/1.1\r\n");
-            request.Append("Host: ").Append(uri.IsDefaultPort ? uri.Host : $"{uri.Host}:{uri.Port}").Append("\r\n");
-            request.Append("Accept: text/event-stream\r\n");
-            request.Append("Accept-Encoding: identity\r\n");
-            request.Append("Connection: close\r\n");
-            request.Append("User-Agent: pie-unity-native-stream/").Append(PieUnityCapabilitiesConstants.Version).Append("\r\n");
-
-            if (!string.IsNullOrEmpty(bearerToken))
-            {
-                var token = bearerToken.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
-                    ? bearerToken.Substring(7)
-                    : bearerToken;
-                request.Append("Authorization: Bearer ").Append(token).Append("\r\n");
-            }
-
-            foreach (var kv in parsedHeaders)
-            {
-                if (string.Equals(kv.Key, "Authorization", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(kv.Key, "Host", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(kv.Key, "Connection", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(kv.Key, "Accept-Encoding", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(kv.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                request.Append(kv.Key).Append(": ").Append(kv.Value).Append("\r\n");
-            }
-
-            if (payload != null)
-            {
-                if (!parsedHeaders.ContainsKey("Content-Type"))
-                    request.Append("Content-Type: application/json\r\n");
-                request.Append("Content-Length: ").Append(payload.Length).Append("\r\n");
-            }
-
-            request.Append("\r\n");
-
-            var headerBytes = Encoding.ASCII.GetBytes(request.ToString());
-            await stream.WriteAsync(headerBytes, 0, headerBytes.Length, cancellationToken);
-            if (payload != null)
-                await stream.WriteAsync(payload, 0, payload.Length, cancellationToken);
-            await stream.FlushAsync(cancellationToken);
-        }
-
-        private static async Task ReadHttpResponseAsync(Stream stream, RequestState state, CancellationToken cancellationToken)
-        {
-            var statusLine = await ReadAsciiLineAsync(stream, cancellationToken);
-            if (string.IsNullOrEmpty(statusLine))
-                throw new IOException("HTTP response was empty");
-
-            var statusParts = statusLine.Split(' ');
-            if (statusParts.Length < 2 || !int.TryParse(statusParts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var statusCode))
-                throw new IOException("HTTP status line was invalid: " + statusLine);
-
-            state.StatusCode = statusCode;
-            PieDiagnostics.Info($"[PieHttpBridge] Response headers [{state.Id}] status={state.StatusCode}");
-
-            var headers = await ReadHeadersAsync(stream, cancellationToken);
-            var isChunked = headers.TryGetValue("transfer-encoding", out var transferEncoding)
-                && transferEncoding.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0;
-            long contentLength = 0;
-            var hasContentLength = headers.TryGetValue("content-length", out var contentLengthText)
-                && long.TryParse(contentLengthText, NumberStyles.Integer, CultureInfo.InvariantCulture, out contentLength);
-
-            if (statusCode >= 400)
-            {
-                var errorBody = isChunked
-                    ? await ReadChunkedTextBodyAsync(stream, cancellationToken)
-                    : hasContentLength
-                        ? await ReadFixedTextBodyAsync(stream, contentLength, cancellationToken)
-                        : await ReadBodyUntilCloseTextAsync(stream, cancellationToken);
-                state.Error = $"HTTP {statusCode}: {errorBody}";
-                return;
-            }
-
-            if (isChunked)
-            {
-                await ReadChunkedSseBodyAsync(stream, state, cancellationToken);
-                return;
-            }
-
-            if (hasContentLength)
-            {
-                await ReadFixedLengthSseBodyAsync(stream, state, contentLength, cancellationToken);
-                return;
-            }
-
-            await ReadUntilCloseSseBodyAsync(stream, state, cancellationToken);
-        }
-
-        private static async Task<Dictionary<string, string>> ReadHeadersAsync(Stream stream, CancellationToken cancellationToken)
-        {
-            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            while (true)
-            {
-                var line = await ReadAsciiLineAsync(stream, cancellationToken);
-                if (line == null || line.Length == 0)
-                    break;
-
-                var separator = line.IndexOf(':');
-                if (separator <= 0)
-                    continue;
-
-                var key = line.Substring(0, separator).Trim();
-                var value = line.Substring(separator + 1).Trim();
-                headers[key] = value;
-            }
-            return headers;
-        }
-
-        private static async Task<string> ReadAsciiLineAsync(Stream stream, CancellationToken cancellationToken)
-        {
-            var bytes = new List<byte>(128);
-            var buffer = new byte[1];
-
-            while (true)
-            {
-                var read = await stream.ReadAsync(buffer, 0, 1, cancellationToken);
-                if (read <= 0)
-                {
-                    if (bytes.Count == 0)
-                        return null;
-                    break;
-                }
-
-                if (buffer[0] == (byte)'\n')
-                    break;
-
-                bytes.Add(buffer[0]);
-            }
-
-            if (bytes.Count > 0 && bytes[bytes.Count - 1] == (byte)'\r')
-                bytes.RemoveAt(bytes.Count - 1);
-
-            return Encoding.ASCII.GetString(bytes.ToArray());
-        }
-
-        private static async Task ReadChunkedSseBodyAsync(Stream stream, RequestState state, CancellationToken cancellationToken)
-        {
-            var buffer = new byte[16 * 1024];
-            while (true)
-            {
-                var sizeLine = await ReadAsciiLineAsync(stream, cancellationToken);
-                if (string.IsNullOrWhiteSpace(sizeLine))
-                    continue;
-
-                var sizeToken = sizeLine.Split(';')[0].Trim();
-                var chunkSize = int.Parse(sizeToken, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
-                if (chunkSize == 0)
-                {
-                    while (true)
-                    {
-                        var trailer = await ReadAsciiLineAsync(stream, cancellationToken);
-                        if (string.IsNullOrEmpty(trailer))
-                            break;
-                    }
-                    break;
-                }
-
-                var remaining = chunkSize;
-                while (remaining > 0)
-                {
-                    var read = await stream.ReadAsync(buffer, 0, Math.Min(buffer.Length, remaining), cancellationToken);
-                    if (read <= 0)
-                        throw new IOException("Chunked response ended unexpectedly");
-                    AppendBodyBytes(state, buffer, read);
-                    remaining -= read;
-                }
-
-                await ConsumeExpectedCrlfAsync(stream, cancellationToken);
-                // Flow control: stop pulling chunks off the socket while the
-                // shared line queue is above the high watermark.
-                await ApplyLineBackpressureAsync(state);
-            }
-        }
-
-        private static async Task ReadFixedLengthSseBodyAsync(Stream stream, RequestState state, long contentLength, CancellationToken cancellationToken)
-        {
-            var remaining = contentLength;
-            var buffer = new byte[16 * 1024];
-            while (remaining > 0)
-            {
-                var read = await stream.ReadAsync(buffer, 0, (int)Math.Min(buffer.Length, remaining), cancellationToken);
-                if (read <= 0)
-                    break;
-                AppendBodyBytes(state, buffer, read);
-                remaining -= read;
-            }
-            await ApplyLineBackpressureAsync(state);
-        }
-
-        private static async Task ReadUntilCloseSseBodyAsync(Stream stream, RequestState state, CancellationToken cancellationToken)
-        {
-            var buffer = new byte[16 * 1024];
-            while (true)
-            {
-                var read = await stream.ReadAsync(buffer, 0, buffer.Length, cancellationToken);
-                if (read <= 0)
-                    break;
-                AppendBodyBytes(state, buffer, read);
-                await ApplyLineBackpressureAsync(state);
-            }
-        }
-
-        private static async Task<string> ReadChunkedTextBodyAsync(Stream stream, CancellationToken cancellationToken)
-        {
-            using var buffer = new MemoryStream();
-            var readBuffer = new byte[8 * 1024];
-            while (true)
-            {
-                var sizeLine = await ReadAsciiLineAsync(stream, cancellationToken);
-                if (string.IsNullOrWhiteSpace(sizeLine))
-                    continue;
-
-                var sizeToken = sizeLine.Split(';')[0].Trim();
-                var chunkSize = int.Parse(sizeToken, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
-                if (chunkSize == 0)
-                {
-                    while (true)
-                    {
-                        var trailer = await ReadAsciiLineAsync(stream, cancellationToken);
-                        if (string.IsNullOrEmpty(trailer))
-                            break;
-                    }
-                    break;
-                }
-
-                var remaining = chunkSize;
-                while (remaining > 0)
-                {
-                    var read = await stream.ReadAsync(readBuffer, 0, Math.Min(readBuffer.Length, remaining), cancellationToken);
-                    if (read <= 0)
-                        throw new IOException("Chunked response ended unexpectedly");
-                    buffer.Write(readBuffer, 0, read);
-                    remaining -= read;
-                }
-
-                await ConsumeExpectedCrlfAsync(stream, cancellationToken);
-            }
-
-            return Encoding.UTF8.GetString(buffer.ToArray());
-        }
-
-        private static async Task<string> ReadFixedTextBodyAsync(Stream stream, long contentLength, CancellationToken cancellationToken)
-        {
-            using var buffer = new MemoryStream();
-            var readBuffer = new byte[8 * 1024];
-            var remaining = contentLength;
-            while (remaining > 0)
-            {
-                var read = await stream.ReadAsync(readBuffer, 0, (int)Math.Min(readBuffer.Length, remaining), cancellationToken);
-                if (read <= 0)
-                    break;
-                buffer.Write(readBuffer, 0, read);
-                remaining -= read;
-            }
-            return Encoding.UTF8.GetString(buffer.ToArray());
-        }
-
-        private static async Task<string> ReadBodyUntilCloseTextAsync(Stream stream, CancellationToken cancellationToken)
-        {
-            using var buffer = new MemoryStream();
-            var readBuffer = new byte[8 * 1024];
-            while (true)
-            {
-                var read = await stream.ReadAsync(readBuffer, 0, readBuffer.Length, cancellationToken);
-                if (read <= 0)
-                    break;
-                buffer.Write(readBuffer, 0, read);
-            }
-            return Encoding.UTF8.GetString(buffer.ToArray());
-        }
-
-        private static async Task ConsumeExpectedCrlfAsync(Stream stream, CancellationToken cancellationToken)
-        {
-            var crlf = new byte[2];
-            var offset = 0;
-            while (offset < 2)
-            {
-                var read = await stream.ReadAsync(crlf, offset, 2 - offset, cancellationToken);
-                if (read <= 0)
-                    throw new IOException("HTTP stream ended before chunk terminator");
-                offset += read;
+                state.ReleaseCts();
             }
         }
 
@@ -785,7 +415,7 @@ namespace Pie
                     request.SetRequestHeader("Accept", "text/event-stream");
 
                 state.NativeRequest = request;
-                state.Cts.Token.Register(() =>
+                state.NativeCancelReg = state.Cts.Token.Register(() =>
                 {
                     try
                     {
@@ -802,14 +432,16 @@ namespace Pie
                 {
                     CompleteUnityWebRequest(state);
                 };
-                PieDiagnostics.Info($"[PieHttpBridge] UnityWebRequest started [{state.Id}] {normalizedMethod} {url}");
+                PieDiagnostics.Info($"[PieHttpBridge] UnityWebRequest started [{state.Id}] {normalizedMethod} {SanitizeUrlForLog(url)}");
             }
             catch (Exception ex)
             {
                 state.Error = ex.Message;
                 state.StatusCode = 0;
                 state.IsComplete = true;
-                PieDiagnostics.Error($"[PieHttpBridge] Failed to start UnityWebRequest: {method} {url} failed: {ex.Message}");
+                try { state.NativeCancelReg.Dispose(); } catch { }
+                state.ReleaseCts();
+                PieDiagnostics.Error($"[PieHttpBridge] Failed to start UnityWebRequest: {method} {SanitizeUrlForLog(url)} failed: {ex.Message}");
             }
         }
 
@@ -848,6 +480,7 @@ namespace Pie
             finally
             {
                 state.IsComplete = true;
+                try { state.NativeCancelReg.Dispose(); } catch { }
                 try
                 {
                     state.NativeRequest?.Dispose();
@@ -857,6 +490,7 @@ namespace Pie
                     // Ignore dispose races.
                 }
                 state.NativeRequest = null;
+                state.ReleaseCts();
             }
         }
 

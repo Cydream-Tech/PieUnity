@@ -14,7 +14,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const SAFE_READ_TOOLS = new Set(["unity_scene_query", "unity_scene_object_inspect", "unity_log_read", "unity_screenshot", "behavior_tree_status"]);
 const ACTIVE_INSTANCE_MAX_AGE_SEC = 120;
 const EXPECTED_SKILL_PROTOCOL_VERSION = "pie-unity-rpc/2";
-const KNOWN_FLAGS = new Set(["project", "instance", "port", "namespace", "name", "data", "tool", "method", "file", "probe", "token", "retries", "waitMs", "configSettleMs", "json", "full", "help"]);
+const KNOWN_FLAGS = new Set(["project", "instance", "port", "url", "namespace", "name", "data", "tool", "method", "file", "probe", "token", "retries", "waitMs", "configSettleMs", "json", "full", "help"]);
 let outputFlags = {};
 
 class InstanceSelectionError extends Error {
@@ -158,7 +158,55 @@ function buildSelectionError(code, message, flags, candidates, extra = {}) {
 	});
 }
 
+function redactUrlForError(raw) {
+	return String(raw || "").replace(/\/\/[^/@\s]+@/g, "//***@");
+}
+
+export function normalizeExplicitUrl(rawUrl) {
+	const raw = String(rawUrl || "").trim();
+	if (!raw) return "";
+	let parsed;
+	try {
+		parsed = new URL(raw);
+	} catch {
+		throw new InstanceSelectionError("INVALID_ARGUMENT", `Invalid --url value: ${redactUrlForError(raw)}`);
+	}
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+		throw new InstanceSelectionError("INVALID_ARGUMENT", `Unsupported --url protocol "${parsed.protocol}" (expected http: or https:)`);
+	}
+	if (parsed.username || parsed.password) {
+		throw new InstanceSelectionError("INVALID_ARGUMENT", "Embedded credentials in --url are not allowed; pass --token or PIE_UNITY_RPC_TOKEN instead.");
+	}
+	const cleanedPath = parsed.pathname.replace(/\/+$/, "").replace(/\/(health|manifest|instances)$/, "");
+	return `${parsed.protocol}//${parsed.host}${cleanedPath}`;
+}
+
+function getInstanceBaseUrl(instance) {
+	if (instance?.baseUrl) return String(instance.baseUrl).replace(/\/+$/, "");
+	return `http://127.0.0.1:${Number(instance?.port || 0)}`;
+}
+
+function makeDirectUrlInstance(rawUrl, flags) {
+	const baseUrl = normalizeExplicitUrl(rawUrl);
+	const parsed = new URL(baseUrl);
+	const port = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+	return {
+		instanceId: String(flags.instance || "").trim() || `remote_${parsed.hostname}_${port}`,
+		projectPath: normalizePath(flags.project || ""),
+		projectName: "",
+		displayName: baseUrl,
+		mode: "remote",
+		baseUrl,
+		port,
+		pid: 0,
+		token: String(flags.token || process.env.PIE_UNITY_RPC_TOKEN || ""),
+	};
+}
+
 export function selectInstance(instances, flags) {
+	if (flags.url) {
+		return makeDirectUrlInstance(flags.url, flags);
+	}
 	const activeInstances = getActiveInstances(instances);
 	const project = normalizePath(flags.project || "");
 	const instanceId = String(flags.instance || "").trim();
@@ -253,6 +301,9 @@ export async function selectReadyInstance(instances, flags) {
 }
 
 function getSelectionCandidates(instances, flags) {
+	if (flags.url) {
+		return [makeDirectUrlInstance(flags.url, flags)];
+	}
 	const activeInstances = getActiveInstances(instances);
 	const project = normalizePath(flags.project || "");
 	const instanceId = String(flags.instance || "").trim();
@@ -309,14 +360,16 @@ async function probeCandidateHealth(candidates, flags) {
 }
 
 async function probeInstanceHealth(instance, flags) {
+	const hasBaseUrl = Boolean(instance?.baseUrl);
+	const isRemote = hasBaseUrl || instance?.mode === "remote";
 	const port = Number(instance?.port || 0);
-	if (port <= 0) return { ready: false, mainThreadResponsive: false };
+	if (!hasBaseUrl && port <= 0) return { ready: false, mainThreadResponsive: false };
 	try {
-		return normalizeEnvelope(await requestJson(`http://127.0.0.1:${port}/health`, {}, {
+		return normalizeEnvelope(await requestJson(`${getInstanceBaseUrl(instance)}/health`, {}, {
 			...flags,
 			retries: 1,
 			waitMs: 100,
-			token: "",
+			token: isRemote ? String(flags?.token || instance?.token || process.env.PIE_UNITY_RPC_TOKEN || "") : "",
 		}));
 	} catch (error) {
 		return {
@@ -346,7 +399,7 @@ function rankInstancesByHealth(instances) {
 
 export async function selectInstanceForCapability(instances, flags, kind, name) {
 	const activeInstances = getActiveInstances(instances);
-	const hasExplicitSelector = Boolean(flags.project || flags.instance || flags.port);
+	const hasExplicitSelector = Boolean(flags.project || flags.instance || flags.port || flags.url);
 	if (hasExplicitSelector) {
 		const instance = await selectReadyInstance(activeInstances, flags);
 		const manifest = await fetchManifestForInstance(instance, flags, { name, retries: 2 });
@@ -508,9 +561,9 @@ function isRpcUnauthorized(response, json) {
 }
 
 function buildTokenRefresh(flags, instance) {
-	// Respect explicit --token overrides: never silently swap a caller-supplied
-	// credential with a different token from the local registry.
-	if (flags && Object.hasOwn(flags, "token")) {
+	// Respect explicit --token overrides and NEVER refresh remote --url
+	// endpoints from the local Unity instance registry (would leak local tokens).
+	if ((flags && (Object.hasOwn(flags, "token") || flags.url)) || instance?.baseUrl || instance?.mode === "remote") {
 		return null;
 	}
 	return (currentToken) => {
@@ -543,7 +596,7 @@ export async function runCli(argv = process.argv) {
 	const { command, flags } = parseArgs(argv);
 	outputFlags = flags;
 	if (flags.help === "true" || command === "help") {
-		writeJson({ description: "Inspect and operate the current pie-unity host.", commands: ["instances", "health", "manifest", "query", "inspect", "edit", "log-read", "script-run", "tool", "rpc", "skill-lint"], help: ["Use --project <path> to select a Unity project.", "Use --json for machine JSON or --full for untruncated TOON.", "skill-lint --file <SKILL.md|dir> [--probe] static checks; --probe also live-verifies runtime.call paths against the selected instance."] });
+		writeJson({ description: "Inspect and operate the current pie-unity host.", commands: ["instances", "health", "manifest", "query", "inspect", "edit", "log-read", "script-run", "tool", "rpc", "skill-lint"], help: ["Use --project <path> or --url <http://host:port> [--token <tok>] to select a local or remote Unity host.", "Use --json for machine JSON or --full for untruncated TOON.", "skill-lint --file <SKILL.md|dir> [--probe] static checks; --probe also live-verifies runtime.call paths against the selected instance."] });
 		return;
 	}
 	if (command === "instances") {
@@ -574,6 +627,7 @@ export async function runCli(argv = process.argv) {
 					if (flags.instance) extra.push("--instance", String(flags.instance));
 					else if (flags.project) extra.push("--project", String(flags.project));
 					if (flags.port) extra.push("--port", String(flags.port));
+					if (flags.url) extra.push("--url", String(flags.url));
 					if (flags.token) extra.push("--token", String(flags.token));
 					const child = await import("node:child_process");
 					const { promisify } = await import("node:util");
@@ -594,13 +648,17 @@ export async function runCli(argv = process.argv) {
 		}
 		case "health": {
 			const instance = await selectReadyInstance(loadRegistry(), flags);
-			const baseUrl = `http://127.0.0.1:${instance.port}`;
-			writeJson(normalizeEnvelope(await requestJson(`${baseUrl}/health`, {}, flags)));
+			const baseUrl = getInstanceBaseUrl(instance);
+			const isRemote = Boolean(instance?.baseUrl) || instance?.mode === "remote";
+			const healthFlags = isRemote
+				? { ...flags, token: String(flags.token || instance.token || process.env.PIE_UNITY_RPC_TOKEN || "") }
+				: flags;
+			writeJson(normalizeEnvelope(await requestJson(`${baseUrl}/health`, {}, healthFlags)));
 			return;
 		}
 		case "manifest": {
 			const instances = loadRegistry();
-			const hasExplicitSelector = Boolean(flags.project || flags.instance || flags.port);
+			const hasExplicitSelector = Boolean(flags.project || flags.instance || flags.port || flags.url);
 			if (hasExplicitSelector || getActiveInstances(instances).length === 1) {
 				const instance = await selectReadyInstance(instances, flags);
 				const manifest = await fetchManifestForInstance(instance, flags, {
@@ -654,7 +712,7 @@ export async function runCli(argv = process.argv) {
 			const name = String(flags.method || "").trim();
 			if (!name) throw new Error("--method is required");
 			const { instance, manifest } = await selectInstanceForCapability(loadRegistry(), flags, "rpc", name);
-			const baseUrl = `http://127.0.0.1:${instance.port}`;
+			const baseUrl = getInstanceBaseUrl(instance);
 			const requestOptions = { ...flags, token: String(flags.token || instance.token || ""), refreshToken: buildTokenRefresh(flags, instance) };
 			requireToken(requestOptions, instance);
 			const response = attachProtocolWarning(
@@ -674,7 +732,7 @@ export async function runCli(argv = process.argv) {
 
 async function runToolCommand(flags, name) {
 	const { instance, manifest } = await selectInstanceForCapability(loadRegistry(), flags, "tool", name);
-	const baseUrl = `http://127.0.0.1:${instance.port}`;
+	const baseUrl = getInstanceBaseUrl(instance);
 	const parsed = parseData(flags.data);
 	const isLongScript = name === "unity_script_run" || name === "game_use_run";
 	const timeoutMs = isLongScript
@@ -773,7 +831,7 @@ async function fetchManifestForInstance(instance, flags, filters = {}) {
 	if (filters.namespace) query.set("namespace", filters.namespace);
 	if (filters.name) query.set("name", filters.name);
 	const suffix = query.toString() ? `?${query.toString()}` : "";
-	const baseUrl = `http://127.0.0.1:${instance.port}`;
+	const baseUrl = getInstanceBaseUrl(instance);
 	return requestJson(`${baseUrl}/manifest${suffix}`, {}, requestOptions);
 }
 

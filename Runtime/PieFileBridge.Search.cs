@@ -17,7 +17,7 @@ namespace Pie
         {
             try
             {
-                var payload = ExecuteFind(rootPath, pattern, compiledPattern, limit, state.Cts.Token);
+                var payload = ExecuteFind(rootPath, pattern, compiledPattern, limit, state.Token);
                 state.ResultJson = JsonUtility.ToJson(payload);
                 PieDiagnostics.Verbose($"[PieFileBridge] find_files done pattern={pattern} matches={payload.Results.Length} dirs={payload.ScannedDirectories} files={payload.ScannedFiles}");
             }
@@ -39,6 +39,7 @@ namespace Pie
             finally
             {
                 state.IsComplete = true;
+                state.ReleaseCts();
             }
         }
 
@@ -46,7 +47,7 @@ namespace Pie
 		{
 			try
 			{
-				var payload = ExecuteReadTextRange(path, offsetLine, limitLines, maxOutputLines, maxOutputBytes, state.Cts.Token);
+				var payload = ExecuteReadTextRange(path, offsetLine, limitLines, maxOutputLines, maxOutputBytes, state.Token);
 				state.ResultJson = JsonUtility.ToJson(payload);
 			}
 			catch (OperationCanceledException)
@@ -61,6 +62,7 @@ namespace Pie
 			finally
 			{
 				state.IsComplete = true;
+				state.ReleaseCts();
 			}
 		}
 
@@ -70,7 +72,7 @@ namespace Pie
 			{
 				if (limit < 0) throw new ArgumentOutOfRangeException(nameof(limit));
 				bool overflow;
-				var entries = ReadDirectoryEntriesBounded(path, limit, out overflow, state.Cts.Token);
+				var entries = ReadDirectoryEntriesBounded(path, limit, out overflow, state.Token);
 				state.ResultJson = JsonUtility.ToJson(new DirectoryReadResult
 				{
 					Entries = entries.Select(Path.GetFileName).ToArray(),
@@ -88,6 +90,7 @@ namespace Pie
 			finally
 			{
 				state.IsComplete = true;
+				state.ReleaseCts();
 			}
 		}
 
@@ -95,7 +98,7 @@ namespace Pie
         {
             try
             {
-                var payload = ExecuteGrep(searchPath, pattern, globPattern, compiledGlob, ignoreCase, literal, contextLines, limit, outputMode, offset, state.Cts.Token);
+                var payload = ExecuteGrep(searchPath, pattern, globPattern, compiledGlob, ignoreCase, literal, contextLines, limit, outputMode, offset, state.Token);
                 state.ResultJson = JsonUtility.ToJson(payload);
                 PieDiagnostics.Verbose($"[PieFileBridge] grep_text done pattern={pattern} matches={payload.MatchCount} files={payload.FilesScanned}");
             }
@@ -117,6 +120,7 @@ namespace Pie
             finally
             {
                 state.IsComplete = true;
+                state.ReleaseCts();
             }
         }
 
@@ -132,7 +136,7 @@ namespace Pie
 				var matches = new List<int>();
 				for (int index = 0; index < lines.Length; index++)
 				{
-					state.Cts.Token.ThrowIfCancellationRequested();
+					state.Token.ThrowIfCancellationRequested();
 					if (regex.IsMatch(lines[index] ?? string.Empty)) matches.Add(index);
 				}
 				state.ResultJson = JsonUtility.ToJson(new RegexLinesResult { MatchLines = matches.ToArray() });
@@ -152,6 +156,7 @@ namespace Pie
 			finally
 			{
 				state.IsComplete = true;
+				state.ReleaseCts();
 			}
 		}
 

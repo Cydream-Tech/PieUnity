@@ -111,6 +111,14 @@ namespace Pie
         public string applicationIdentifier = "";
         public string mode = "";
         public int port;
+        public string unityVersion = "";
+        public string platform = "";
+        public string scriptingBackend = "";
+        public string graphicsDeviceType = "";
+        public string graphicsDeviceName = "";
+        public string colorSpace = "";
+        public bool isDebugBuild = false;
+        public bool remoteRpcEnabled = false;
         public bool running = true;
         public bool ready = true;
         public bool domainReloadPending = false;

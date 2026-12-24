@@ -368,6 +368,7 @@ namespace Pie
         [InitializeOnLoadMethod]
         private static void RestoreAfterDomainReload()
         {
+            ScriptableObject apiObj = null;
             try
             {
                 _lastNativeExecutionGuid = SessionState.GetString(LastExecutionGuidKey, "") ?? "";
@@ -388,13 +389,17 @@ namespace Pie
                 // authoritative IsRunning reconciliation to delayCall so InitializeOnLoadMethod
                 // ordering cannot cancel a healthy native run before UTF restores its runner table.
                 var errorCallbacksType = FindType("UnityEditor.TestTools.TestRunner.Api.IErrorCallbacks");
-                var apiObj = ScriptableObject.CreateInstance(apiType);
+                apiObj = ScriptableObject.CreateInstance(apiType);
                 _activeProxy = RegisterSingleRunCallback(restored.RunId, apiObj, apiType, callbacksType, errorCallbacksType);
                 _pendingReloadReconciliation = true;
                 EditorApplication.delayCall += CompleteReloadReconciliation;
             }
             catch
             {
+                if (_activeProxy == null && apiObj != null)
+                {
+                    try { UnityEngine.Object.DestroyImmediate(apiObj); } catch { }
+                }
                 // Best-effort domain-reload recovery.
             }
         }

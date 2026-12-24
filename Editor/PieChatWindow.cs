@@ -239,7 +239,7 @@ namespace Pie.Editor
         {
             AssemblyReloadEvents.beforeAssemblyReload -= HandleBeforeAssemblyReload;
             EditorApplication.update -= TickRecoveryRestore;
-            PieHostBridge.Unregister("pie.interaction");
+            PieHostBridge.Unregister("pie.interaction", HandleInteractionHostCall);
             if (_currentWindow == this)
                 _currentWindow = null;
             ClearThumbnailCache();
