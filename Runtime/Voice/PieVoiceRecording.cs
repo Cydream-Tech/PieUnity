@@ -118,8 +118,8 @@ namespace Pie
             {
                 try
                 {
-                    if (Microphone.IsRecording(_deviceName))
-                        _streamedFrameCursor = Mathf.Clamp(Microphone.GetPosition(_deviceName), 0, _clip.samples);
+                    if (PieUnityMicrophone.IsRecording(_deviceName))
+                        _streamedFrameCursor = Mathf.Clamp(PieUnityMicrophone.GetPosition(_deviceName), 0, _clip.samples);
                 }
                 catch { /* ignore */ }
             }
@@ -233,7 +233,15 @@ namespace Pie
                 PieDiagnostics.Verbose($"[PieVoice] native capture '{captureProvider.Id}' unavailable ({captureError}); falling back to UnityEngine.Microphone");
             }
 
-            var devices = Microphone.devices;
+            if (!PieUnityMicrophone.IsAvailable)
+            {
+                Complete(PieVoiceResult.Failure(
+                    PieVoiceErrorCode.MicrophoneUnavailable,
+                    "UnityEngine.Microphone is unavailable in this build. Set Microphone Usage Description in Player Settings (macOS/iOS), define PIE_ENABLE_UNITY_MICROPHONE in Scripting Define Symbols (Android/other), or install com.pie.voice.local to enable microphone capture."));
+                return;
+            }
+
+            var devices = PieUnityMicrophone.Devices;
             if (devices == null || devices.Length == 0)
             {
                 Complete(PieVoiceResult.Failure(PieVoiceErrorCode.MicrophoneUnavailable, "No microphone devices are available."));
@@ -247,7 +255,7 @@ namespace Pie
                 return;
             }
 
-            if (Microphone.IsRecording(_deviceName))
+            if (PieUnityMicrophone.IsRecording(_deviceName))
             {
                 Complete(PieVoiceResult.Failure(PieVoiceErrorCode.RecordingAlreadyActive, $"Microphone is already recording: {_deviceName}"));
                 return;
@@ -255,7 +263,7 @@ namespace Pie
 
             try
             {
-                _clip = Microphone.Start(_deviceName, _request.ContinuousMode, maxSeconds, sampleRate);
+                _clip = PieUnityMicrophone.Start(_deviceName, _request.ContinuousMode, maxSeconds, sampleRate);
             }
             catch (Exception ex)
             {
@@ -276,7 +284,7 @@ namespace Pie
             TryStartStreamingSession();
             if (_request.ContinuousMode && _streamingSession == null)
             {
-                try { Microphone.End(_deviceName); } catch { /* ignore */ }
+                try { PieUnityMicrophone.End(_deviceName); } catch { /* ignore */ }
                 Complete(PieVoiceResult.Failure(
                     PieVoiceErrorCode.InternalError,
                     "Failed to initialize local streaming ASR session for hands-free mode."));
@@ -318,8 +326,8 @@ namespace Pie
             var frameCount = 0;
             try
             {
-                if (Microphone.IsRecording(_deviceName))
-                    frameCount = Microphone.GetPosition(_deviceName);
+                if (PieUnityMicrophone.IsRecording(_deviceName))
+                    frameCount = PieUnityMicrophone.GetPosition(_deviceName);
             }
             catch
             {
@@ -328,7 +336,7 @@ namespace Pie
 
             try
             {
-                Microphone.End(_deviceName);
+                PieUnityMicrophone.End(_deviceName);
             }
             catch
             {
@@ -576,7 +584,7 @@ namespace Pie
 
             try
             {
-                var pos = Microphone.IsRecording(_deviceName) ? Microphone.GetPosition(_deviceName) : 0;
+                var pos = PieUnityMicrophone.IsRecording(_deviceName) ? PieUnityMicrophone.GetPosition(_deviceName) : 0;
                 var totalFrames = _clip.samples;
                 if (totalFrames <= 0)
                     return;
@@ -803,7 +811,7 @@ namespace Pie
             {
                 try
                 {
-                    Microphone.End(_deviceName);
+                    PieUnityMicrophone.End(_deviceName);
                 }
                 catch
                 {

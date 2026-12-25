@@ -6,7 +6,7 @@ namespace Pie
 {
     public static class PieUnityCapabilitiesConstants
     {
-        public const string Version = "0.1.72";
+        public const string Version = "0.1.73";
         public const int DefaultPort = 8091;
         public const int MaxPort = 8100;
         public const int RegistryTtlSeconds = 120;

@@ -27,12 +27,17 @@ ungenerated in an optimized IL2CPP player).
    check runs once per domain reload and regenerates when stale on Standalone or Android (including Quest). Default ON;
    opt out with `PieSettings.autoGeneratePuerTSBindings`. Failures are
    warnings, never editor-blocking.
-3. **Build gate** — IL2CPP player builds verify freshness. If stale, the gate
+3. **Build gate** — IL2CPP player builds verify freshness. Default ON; hosts
+   that own their own PuerTS generation/build pipeline can opt out via
+   `PieSettings.enforcePuerTSBuildGate = false` (logs a non-blocking advisory
+   and skips IL2CPP target/policy/freshness/define checks; `ENABLE_INPUT_SYSTEM`
+   define-loss protection still runs). If stale while enabled, the gate
    self-heals (regenerates) and fails that one build with a "re-run" message
    (scripts changed, the in-flight build cannot continue). With
-   `PIE_PUERTS_GEN_STRICT=1` (or `true`, recommended for CI) it fails without
-   healing; install-time auto-generation and implicit define repair are also
-   disabled. Explicit menu/API/batch generation is still permitted.
+   `PIE_PUERTS_GEN_STRICT=1` (or `true`, recommended for CI) it always enforces
+   the strict gate (overriding `PieSettings.enforcePuerTSBuildGate`) and fails
+   without healing; install-time auto-generation and implicit define repair are
+   also disabled. Explicit menu/API/batch generation is still permitted.
 4. **Define rule** — `PUERTS_DISABLE_IL2CPP_OPTIMIZATION` is managed for you:
    generated bindings present => the define is removed (optimization on);
    absent => the define is added (explicit reflection fallback). A stale
@@ -304,7 +309,7 @@ do not leave the disable define alongside GenV2 output.
 | Standalone Windows/macOS/Linux IL2CPP | allowed target family; dogfood validation was macOS, Unity 6000.0.67f1; Windows/Linux still need platform verification |
 | Android / Quest IL2CPP | allowed target family; requires Android PuerTS/V8 native plugin, matching active target, and target-specific generated outputs; real device validation must be recorded separately |
 | Editor (Mono) | reflection path requires the runtime delegate ABI registrations above; ungenerated fallback native regression still needs verification |
-| iOS / WebGL | **unsupported** by this product pipeline; implicit generation warns/skips, explicit generation and IL2CPP builds fail actionably |
+| iOS / WebGL | **unsupported** by this product pipeline; implicit generation warns/skips, explicit generation and IL2CPP builds fail actionably (unless `PieSettings.enforcePuerTSBuildGate = false` in non-strict mode, which skips the gate with a non-blocking warning) |
 | Consoles / other targets | **unsupported** until separately validated |
 
 There is no guaranteed reflection fallback for unsupported targets. In particular,
@@ -340,3 +345,8 @@ Minimum supported Unity remains 2022.3; the generation path is validated on
   Tools/Pie/PuerTS Bindings/Show Status.
 - Builds fail in CI with the strict message: regenerate and commit
   `Assets/Gen/`, or run the batch entry before the build step.
+- Host project already manages `Assets/Gen/` outside Pie's stamp workflow (e.g.
+  dual-target Standalone + Android IL2CPP builds): set both
+  `autoGeneratePuerTSBindings = false` and `enforcePuerTSBuildGate = false` in
+  `Assets/Pie/PieSettings.asset` (note that `PIE_PUERTS_GEN_STRICT=1` or `true`
+  still overrides the opt-out for strict CI and smoke builds).

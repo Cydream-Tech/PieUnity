@@ -13,8 +13,16 @@ namespace Pie.Editor
     /// preserves from stripping. With auto-generation enabled (the default)
     /// this gate should never trigger; it exists for opted-out hosts and CI.
     ///
+    /// Hosts that own their own PuerTS generation/build pipeline (for example
+    /// dual-target projects managing Assets/Gen outside Pie's stamp workflow)
+    /// may opt out via PieSettings.enforcePuerTSBuildGate = false, which skips
+    /// IL2CPP target/policy/freshness/define enforcement (while keeping the
+    /// ENABLE_INPUT_SYSTEM define-loss guard active). Setting
+    /// PIE_PUERTS_GEN_STRICT=1 (or true) always overrides that opt-out so CI
+    /// strictness cannot be silently disabled by project settings.
+    ///
     /// Behavior when stale at build time:
-    ///  - PIE_PUERTS_GEN_STRICT=1 (recommended for CI): fail immediately.
+    ///  - PIE_PUERTS_GEN_STRICT=1 (or true, recommended for CI): fail immediately.
     ///  - otherwise: self-heal — regenerate + fix the optimization define,
     ///    then fail THIS build with a clear "re-run the build" message,
     ///    because the new/changed scripts require a recompile that aborts the
@@ -58,6 +66,12 @@ namespace Pie.Editor
             if (PlayerSettings.GetScriptingBackend(target) != ScriptingImplementation.IL2CPP)
                 return;
 
+            if (!PiePuerTSBindingGenerator.IsStrict() && !PiePuerTSBindingGenerator.IsBuildGateEnabled())
+            {
+                LogDisabledGateAdvisory(target, report.summary.platformGroup, report.summary.platform, isServer);
+                return;
+            }
+
             if (isServer)
                 throw new BuildFailedException("[Pie] Standalone Dedicated Server IL2CPP builds are unsupported for PuerTS xIl2cpp bindings. Switch to Standalone Player or Android, or use Mono for Dedicated Server.");
 
@@ -100,7 +114,9 @@ namespace Pie.Editor
             }
 
             if (PiePuerTSBindingGenerator.IsStrict()
-                && (";" + PlayerSettings.GetScriptingDefineSymbols(target) + ";").Contains(";" + PiePuerTSBindingGenerator.DisableOptimizationDefine + ";"))
+                && PiePuerTSBindingGenerator.ContainsDefine(
+                    PlayerSettings.GetScriptingDefineSymbols(target) ?? "",
+                    PiePuerTSBindingGenerator.DisableOptimizationDefine))
                 throw new BuildFailedException("[Pie] Strict mode forbids implicit define repair. Run GenerateAllBatch explicitly, allow recompilation, and retry until exit 0 before building.");
 
             if (PiePuerTSBindingGenerator.ApplyDefineRule(target))
@@ -110,6 +126,72 @@ namespace Pie.Editor
                 throw new BuildFailedException(
                     "[Pie] Fixed the PUERTS_DISABLE_IL2CPP_OPTIMIZATION define for the current target "
                     + "(generated bindings and the define were inconsistent). Re-run the build.");
+            }
+        }
+
+        private const string StrictOverrideHint = "Set PIE_PUERTS_GEN_STRICT=1 (or true) to override.";
+
+        private static void LogDisabledGateAdvisory(
+            NamedBuildTarget target,
+            BuildTargetGroup platformGroup,
+            BuildTarget platform,
+            bool isServer)
+        {
+            if (isServer)
+            {
+                Debug.LogWarning($"[Pie] PuerTS IL2CPP build gate skipped for Standalone Dedicated Server ({platform}; PieSettings.enforcePuerTSBuildGate is disabled). Standalone Dedicated Server IL2CPP is unsupported for PuerTS xIl2cpp bindings. {StrictOverrideHint}");
+                return;
+            }
+
+            var targetName = target.TargetName;
+            if (!PiePuerTSBindingGenerator.IsSupportedTargetGroup(platformGroup))
+            {
+                Debug.LogWarning($"[Pie] PuerTS IL2CPP build gate skipped for unsupported target {platform} ({targetName}; PieSettings.enforcePuerTSBuildGate is disabled). {StrictOverrideHint}");
+                return;
+            }
+
+            try
+            {
+                var defines = PlayerSettings.GetScriptingDefineSymbols(target) ?? "";
+                var hasDisableDefine = PiePuerTSBindingGenerator.ContainsDefine(
+                    defines,
+                    PiePuerTSBindingGenerator.DisableOptimizationDefine);
+
+                if (PiePuerTSBindingGenerator.HasExternalNativeOutputDefine(defines))
+                {
+                    if (hasDisableDefine)
+                    {
+                        Debug.LogWarning($"[Pie] PuerTS IL2CPP build gate skipped for {targetName} (PieSettings.enforcePuerTSBuildGate is disabled; external native output define is set alongside {PiePuerTSBindingGenerator.DisableOptimizationDefine}). {StrictOverrideHint}");
+                    }
+                    else
+                    {
+                        Debug.Log($"[Pie] PuerTS IL2CPP build gate skipped for {targetName} (PieSettings.enforcePuerTSBuildGate is disabled; host uses external native output). {StrictOverrideHint}");
+                    }
+                    return;
+                }
+
+                var generatedPresent = PiePuerTSBindingGenerator.HasGeneratedBindings();
+
+                if (generatedPresent && !hasDisableDefine)
+                {
+                    Debug.Log($"[Pie] PuerTS IL2CPP build gate skipped for {targetName} (PieSettings.enforcePuerTSBuildGate is disabled; generated bindings present). {StrictOverrideHint}");
+                }
+                else if (!generatedPresent && hasDisableDefine)
+                {
+                    Debug.Log($"[Pie] PuerTS IL2CPP build gate skipped for {targetName} (PieSettings.enforcePuerTSBuildGate is disabled; {PiePuerTSBindingGenerator.DisableOptimizationDefine} is set). {StrictOverrideHint}");
+                }
+                else if (generatedPresent && hasDisableDefine)
+                {
+                    Debug.LogWarning($"[Pie] PuerTS IL2CPP build gate skipped for {targetName} (PieSettings.enforcePuerTSBuildGate is disabled), but generated bindings coexist with {PiePuerTSBindingGenerator.DisableOptimizationDefine}. Verify host PuerTS defines before shipping. {StrictOverrideHint}");
+                }
+                else
+                {
+                    Debug.LogWarning($"[Pie] PuerTS IL2CPP build gate skipped for {targetName} (PieSettings.enforcePuerTSBuildGate is disabled), but required generated bindings are missing and {PiePuerTSBindingGenerator.DisableOptimizationDefine} is not set. Verify your host PuerTS pipeline before shipping. {StrictOverrideHint}");
+                }
+            }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning($"[Pie] PuerTS IL2CPP build gate skipped for {targetName} (PieSettings.enforcePuerTSBuildGate is disabled; advisory check failed: {ex.Message}). {StrictOverrideHint}");
             }
         }
 

@@ -519,6 +519,44 @@ namespace Pie.Editor
             return false;
         }
 
+        internal static string GetProjectSettingsAssetPath()
+        {
+            var dataPath = Application.dataPath;
+            if (!string.IsNullOrEmpty(dataPath))
+            {
+                var projectRoot = Path.GetDirectoryName(dataPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (!string.IsNullOrEmpty(projectRoot))
+                    return Path.Combine(projectRoot, "ProjectSettings", "ProjectSettings.asset");
+            }
+            return "ProjectSettings/ProjectSettings.asset";
+        }
+
+        private static bool TryReadActiveInputHandlerFromUnity(out int activeInputHandler)
+        {
+            activeInputHandler = -1;
+#if UNITY_EDITOR
+            try
+            {
+                var assets = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/ProjectSettings.asset");
+                if (assets != null && assets.Length > 0 && assets[0] != null)
+                {
+                    var so = new SerializedObject(assets[0]);
+                    var prop = so.FindProperty("activeInputHandler");
+                    if (prop != null && prop.propertyType == SerializedPropertyType.Integer)
+                    {
+                        activeInputHandler = prop.intValue;
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                // Fall back to YAML reader / cross-assembly check.
+            }
+#endif
+            return false;
+        }
+
         internal static string[] FindMissingInputSystemDefineAssemblies()
         {
             var editorAssemblies = CompilationPipeline.GetAssemblies(AssembliesType.Editor) ?? Array.Empty<UnityEditor.Compilation.Assembly>();
@@ -536,21 +574,34 @@ namespace Pie.Editor
                 }
             }
 
+            if (!packageInstalled)
+                return Array.Empty<string>();
+
             bool inputSystemExpected = false;
-            if (packageInstalled
-                && TryReadActiveInputHandler("ProjectSettings/ProjectSettings.asset", out int handler)
-                && (handler == 1 || handler == 2))
+            if (TryReadActiveInputHandlerFromUnity(out int handler)
+                || TryReadActiveInputHandler(GetProjectSettingsAssetPath(), out handler))
             {
-                inputSystemExpected = true;
+                if (handler == 0)
+                    return Array.Empty<string>();
+                if (handler == 1 || handler == 2)
+                    inputSystemExpected = true;
             }
             else
             {
+                // Unreadable ProjectSettings.asset fallback (e.g. non-Unity test harness
+                // or binary asset when SerializedObject is unavailable): only trust
+                // assemblies known not to declare ENABLE_INPUT_SYSTEM via asmdef versionDefines.
                 foreach (var asm in editorAssemblies)
-                    if (AssemblyHasDefine(asm, InputSystemDefine)) { inputSystemExpected = true; break; }
-                if (!inputSystemExpected)
                 {
-                    foreach (var asm in playerAssemblies)
-                        if (AssemblyHasDefine(asm, InputSystemDefine)) { inputSystemExpected = true; break; }
+                    if (asm == null || string.IsNullOrEmpty(asm.name)) continue;
+                    if (!AssemblyHasDefine(asm, InputSystemDefine)) continue;
+                    if (string.Equals(asm.name, "Pie.Editor", StringComparison.Ordinal)
+                        || string.Equals(asm.name, "Assembly-CSharp", StringComparison.Ordinal)
+                        || string.Equals(asm.name, "Assembly-CSharp-Editor", StringComparison.Ordinal))
+                    {
+                        inputSystemExpected = true;
+                        break;
+                    }
                 }
             }
 
@@ -583,6 +634,15 @@ namespace Pie.Editor
             if (string.Equals(asm.name, "Assembly-CSharp", StringComparison.Ordinal)
                 || string.Equals(asm.name, "Pie.Runtime", StringComparison.Ordinal))
                 return true;
+            if (asm.assemblyReferences != null)
+            {
+                for (int i = 0; i < asm.assemblyReferences.Length; i++)
+                {
+                    var refAsm = asm.assemblyReferences[i];
+                    if (refAsm != null && string.Equals(refAsm.name, "Unity.InputSystem", StringComparison.Ordinal))
+                        return true;
+                }
+            }
             if (asm.compiledAssemblyReferences != null)
             {
                 for (int i = 0; i < asm.compiledAssemblyReferences.Length; i++)
@@ -641,17 +701,59 @@ namespace Pie.Editor
             return false;
         }
 
-        private static bool ContainsDefine(string defines, string define)
+        internal static bool ContainsDefine(string defines, string define)
         {
-            return (";" + defines + ";").Contains(";" + define + ";");
+            if (string.IsNullOrEmpty(defines) || string.IsNullOrEmpty(define))
+                return false;
+            var parts = defines.Split(';');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (string.Equals(parts[i].Trim(), define, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+
+        internal static bool HasExternalNativeOutputDefine(string playerDefines)
+        {
+            if (ContainsDefine(playerDefines, "CPP_OUTPUT_TO_NATIVE_SRC")
+                || ContainsDefine(playerDefines, "PUERTS_CPP_OUTPUT_TO_UPM"))
+                return true;
+            var editorAssemblies = CompilationPipeline.GetAssemblies(AssembliesType.Editor);
+            if (editorAssemblies != null)
+            {
+                foreach (var assembly in editorAssemblies)
+                {
+                    if (assembly?.defines == null) continue;
+                    foreach (var define in assembly.defines)
+                    {
+                        var trimmed = define?.Trim();
+                        if (string.Equals(trimmed, "CPP_OUTPUT_TO_NATIVE_SRC", StringComparison.Ordinal)
+                            || string.Equals(trimmed, "PUERTS_CPP_OUTPUT_TO_UPM", StringComparison.Ordinal))
+                            return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private static string RemoveDefine(string defines, string define)
         {
-            return (";" + defines + ";").Replace(";" + define + ";", ";").Trim(';');
+            if (string.IsNullOrEmpty(defines))
+                return "";
+            var parts = defines.Split(';');
+            var kept = new List<string>(parts.Length);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                var trimmed = parts[i].Trim();
+                if (trimmed.Length == 0 || string.Equals(trimmed, define, StringComparison.Ordinal))
+                    continue;
+                kept.Add(trimmed);
+            }
+            return string.Join(";", kept);
         }
 
-        // ── auto-generate setting (PieSettings) ─────────────────────────
+        // ── PieSettings binding policy switches ─────────────────────────
 
         /// <summary>
         /// PieSettings.autoGeneratePuerTSBindings (default true). Missing
@@ -664,19 +766,95 @@ namespace Pie.Editor
             return settings == null || settings.AutoGeneratePuerTSBindings;
         }
 
+        /// <summary>
+        /// PieSettings.enforcePuerTSBuildGate (default true). Missing settings
+        /// asset means a fresh install, where enforcing the IL2CPP binding build
+        /// gate is the product intent, so the default is true.
+        /// </summary>
+        public static bool IsBuildGateEnabled()
+        {
+            var settings = LoadPieSettingsAsset();
+            return settings == null || settings.EnforcePuerTSBuildGate;
+        }
+
+        /// <summary>
+        /// Reads both binding policy switches in a single AssetDatabase lookup
+        /// without throwing (defaults to true, true on lookup failure).
+        /// </summary>
+        internal static void TryReadPolicyFlags(out bool autoGenerateEnabled, out bool buildGateEnabled)
+        {
+            autoGenerateEnabled = true;
+            buildGateEnabled = true;
+            try
+            {
+                var settings = LoadPieSettingsAsset();
+                if (settings != null)
+                {
+                    autoGenerateEnabled = settings.AutoGeneratePuerTSBindings;
+                    buildGateEnabled = settings.EnforcePuerTSBuildGate;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[Pie] Failed to read PieSettings binding policy flags; defaulting to enabled: " + ex.Message);
+            }
+        }
+
+        private static bool IsExcludedSettingsFallbackPath(string normalizedPath)
+        {
+            return string.IsNullOrEmpty(normalizedPath)
+                || string.Equals(normalizedPath, "Assets/PiePlayerSmoke/PieSettings.asset", StringComparison.OrdinalIgnoreCase)
+                || normalizedPath.StartsWith("Assets/Samples/", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static PieSettings LoadPieSettingsAsset()
         {
-            var direct = AssetDatabase.LoadAssetAtPath<PieSettings>(PieProjectPaths.GetDefaultSettingsAssetPath());
+            var defaultPath = PieProjectPaths.GetDefaultSettingsAssetPath();
+            var direct = AssetDatabase.LoadAssetAtPath<PieSettings>(defaultPath);
             if (direct != null)
                 return direct;
-            var guids = AssetDatabase.FindAssets("t:PieSettings");
+            var guids = AssetDatabase.FindAssets("t:PieSettings", new[] { "Assets" });
+            if (guids == null || guids.Length == 0)
+                return null;
+
+            var candidatePaths = new List<string>(guids.Length);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var guid in guids)
             {
-                var asset = AssetDatabase.LoadAssetAtPath<PieSettings>(AssetDatabase.GUIDToAssetPath(guid));
-                if (asset != null)
-                    return asset;
+                var rawPath = AssetDatabase.GUIDToAssetPath(guid);
+                if (string.IsNullOrEmpty(rawPath))
+                    continue;
+                var normalized = rawPath.Replace('\\', '/');
+                if (IsExcludedSettingsFallbackPath(normalized) || !seen.Add(normalized))
+                    continue;
+                candidatePaths.Add(normalized);
             }
-            return null;
+
+            candidatePaths.Sort(StringComparer.Ordinal);
+            PieSettings selected = null;
+            string selectedPath = null;
+            var loadedPaths = new List<string>();
+            foreach (var path in candidatePaths)
+            {
+                var asset = AssetDatabase.LoadAssetAtPath<PieSettings>(path);
+                if (asset == null)
+                    continue;
+                loadedPaths.Add(path);
+                if (selected == null)
+                {
+                    selected = asset;
+                    selectedPath = path;
+                }
+            }
+
+            if (loadedPaths.Count > 1)
+            {
+                Debug.LogWarning(
+                    $"[Pie] Multiple PieSettings assets found ({string.Join(", ", loadedPaths)}); using '{selectedPath}'. "
+                    + $"Place the canonical asset at {defaultPath}.");
+            }
+
+            return selected;
         }
     }
 }

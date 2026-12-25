@@ -31,7 +31,28 @@ description: Standard Model Context Protocol (MCP) stdio bridge for PieUnity (`c
 - `--project <path>`: prefer the Unity instance matching this project path (auto-selects runtime over editor when PlayMode is active)
 - `--instance <id>`: target a specific `instanceId`
 - `--port <port>` / `--token <token>`: connect directly to an explicit local RPC port
+- `--url <http://host:port>`: connect directly to a remote/LAN Unity Editor or Development Player (pair with `--token <tok>` or `PIE_UNITY_RPC_TOKEN`; embedded credentials in `--url` are rejected; start the target Unity Player with `-pieRpcBindHost <host|+>` or `PIE_UNITY_RPC_ALLOW_REMOTE=1`)
 - `--namespace <ns>`: optional capability namespace filter (e.g. `unity.scene`, `unity.test`, `behavior_tree`)
+
+### Remote / LAN Player (`mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "pie-unity-remote": {
+      "command": "node",
+      "args": [
+        "<path-to-com.pie.agent>/Skills/pie-unity-mcp/pie-unity-mcp.mjs",
+        "--url",
+        "http://192.168.1.50:8091"
+      ],
+      "env": {
+        "PIE_UNITY_RPC_TOKEN": "<rpc-token>"
+      }
+    }
+  }
+}
+```
 
 ## Exposed MCP Surface
 

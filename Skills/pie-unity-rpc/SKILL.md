@@ -1,13 +1,13 @@
 ---
 name: pie-unity-rpc
-description: Connect to a local pie-unity instance for Unity project discovery, health checks, manifest lookup, and a small set of stable RPC/tool calls. Use when working on a Unity project that imports pie-unity.
+description: Connect to a local or remote LAN pie-unity instance for Unity project discovery, health checks, manifest lookup, and a small set of stable RPC/tool calls. Use when working on a Unity project that imports pie-unity.
 ---
 
 # Pie Unity RPC
 
 Canonical source: this skill ships with the `com.pie.agent` Unity package under `Skills/pie-unity-rpc`. Use the copy from the current Unity project's resolved package so the helper, host manifest, and protocol version stay aligned. Do not use a copied global skill.
 
-Use the helper script `pie-unity-rpc.js` to talk to local `pie-unity` instances. Prefer the shell-style host workflow:
+Use the helper script `pie-unity-rpc.js` to talk to local or remote LAN `pie-unity` instances. Prefer the shell-style host workflow:
 
 1. Discover instances
 2. Select the target project or instance
@@ -46,7 +46,7 @@ Selection behavior:
 
 - if there is only one active instance, the helper uses it automatically
 - `--project` is treated as a matching hint, not only as an exact path
-- for `tool` and `rpc` commands without `--project`, `--instance`, or `--port`, the helper inspects candidate manifests and selects the only host that exposes the requested capability
+- for `tool` and `rpc` commands without `--project`, `--instance`, `--port`, or `--url`, the helper inspects candidate manifests and selects the only host that exposes the requested capability
 - if multiple candidates remain, the helper returns a structured candidate list; show it and ask the user which instance to use
 - prefer `--instance` when the user already knows the target instance ID
 - when PlayMode/runtime is alive, expect the helper to surface the runtime owner as the primary discoverable host
@@ -56,7 +56,22 @@ Selection behavior:
 ```bash
 node <script> health --project "/abs/path/to/project"
 node <script> health --instance "<instance-id>"
+node <script> health --url "http://192.168.1.50:8091" --token "<rpc-token>"
 ```
+
+## Remote / LAN Unity Hosts
+
+To target a Unity Development Player or Editor running on another machine (Windows/Linux LAN, Android `adb forward`, or iOS USB tunnel) without local `~/.pie-unity/instances` discovery:
+
+1. Start the target Unity Development Player with `-pieRpcBindHost <host|+>` (or `PIE_UNITY_RPC_ALLOW_REMOTE=1` with optional `PIE_UNITY_RPC_BIND_HOST`, defaulting to `+`). Release non-Development builds stay loopback-only.
+2. Pass `--url <http://host:port>` together with `--token <tok>` or the `PIE_UNITY_RPC_TOKEN` environment variable. Embedded credentials in `--url` (`http://user:pass@...`) are rejected.
+
+```bash
+PIE_UNITY_RPC_TOKEN="<rpc-token>" node <script> health --url "http://192.168.1.50:8091"
+PIE_UNITY_RPC_TOKEN="<rpc-token>" node <script> manifest --url "http://192.168.1.50:8091" --namespace unity
+```
+
+Explicit `--url` targets never silently fall back to local instance discovery or overwrite your explicit token from `~/.pie-unity/instances`.
 
 ## Manifest
 

@@ -554,6 +554,8 @@ Create a settings asset from:
 - `File Tool Roots`
 - `Default File Tool Root Editor`
 - `Default File Tool Root Runtime`
+- `Auto Generate PuerTS Bindings` (default on; regenerates PuerTS xIl2cpp bindings in the Editor when stale)
+- `Enforce PuerTS Build Gate` (default on; enforces PuerTS xIl2cpp checks before IL2CPP player builds, always overridden by `PIE_PUERTS_GEN_STRICT=1` or `true`)
 
 File tool roots let you expose named filesystem roots to `read_file`, `write_file`, `edit_file`, `list_dir`, `grep_text`, and `find_files`.
 

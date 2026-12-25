@@ -1,0 +1,191 @@
+// GameUse v2 reference harness:
+// - Four-channel WorldMemory (env / actors / items / zones) + ArchetypeCard registry
+// - WorkingMemoryProjector (quotas + salience + role-based LOD pruning)
+// - On-demand low-res visual escalation ONLY on blind spots (modal UI / unknown / stuck)
+// - Designed to run with HybridV2Policy.mjs.txt + decisionApi (+ optional visualDecisionApi)
+//
+// Replace CS.MyGame.Snapshot and CS.MyGame.Act with your game's authoritative
+// manager snapshot & action entry points (or PieInputHands key synthesis).
+
+const memory = ctx.gameUse.createWorldMemory({
+  dynamicStaleS: 6,
+  dynamicForgetS: 18,
+  archetypes: [
+    { type: "ShopNPC", interactHow: "press E within 2m", wants: "3 iron_ore -> keycard", persistent: true },
+    { type: "Medkit", useHow: "use slot 3", useWhen: "hpPct < 50", consumable: true },
+    { type: "HazardZone", effect: "damage", persistent: true },
+  ],
+});
+
+let lastVisualAtS;
+
+function isActionOk(result) {
+  if (result && typeof result === "object") {
+    if ("ok" in result) return Boolean(result.ok);
+    if ("success" in result) return Boolean(result.success);
+  }
+  return Boolean(result);
+}
+
+export const harness = {
+  goal: "Stay alive, resolve any modal UI, trade with the shop NPC if needed, and reach the exit",
+  tempo: 2,
+  stallSeconds: 20,
+
+  async observe(surface) {
+    const snap = await surface.read("snapshot");
+    const nowS = typeof snap.t === "number" ? snap.t : surface.t;
+
+    // Reset instance memory automatically whenever the scene/run epoch changes.
+    memory.ensureEpoch(String(snap.epoch ?? "run-1"));
+
+    // 1. Environment + Self Capability Mask channel
+    memory.updateEnvironment({
+      hpPct: snap.hpPct,
+      grounded: snap.grounded,
+      stuck: Boolean(snap.stuck),
+      openSectors: snap.openSectors,
+      actionMask: snap.actionMask,
+      reachability: snap.reachability,
+    }, nowS);
+
+    // 2. Actors channel (from authoritative managers + PieSpatialProbe LOS)
+    for (const actor of snap.actors ?? []) {
+      memory.upsertActor(actor, nowS);
+    }
+
+    // 3. Items channel: world drops + authoritative bag sync
+    for (const worldItem of snap.worldItems ?? []) {
+      memory.upsertItem({ ...worldItem, where: "world" }, nowS);
+    }
+    if (Array.isArray(snap.bag)) {
+      memory.syncBagItems(snap.bag, nowS);
+    }
+
+    // 4. Zones channel (from PieSpatialProbe.EvaluateZone)
+    for (const zone of snap.zones ?? []) {
+      memory.upsertZone(zone, nowS);
+    }
+
+    // Project a compact Working Memory slice (<= 10 entities, role-based LOD).
+    const workingMemory = ctx.gameUse.projectWorkingMemory(memory, {
+      nowS,
+      maxEntities: 10,
+      pinnedQuota: 3,
+      threatQuota: 3,
+      pinnedIds: snap.pinnedIds ?? [],
+      goalTypes: ["ShopNPC", "ExitDoor", "Medkit"],
+    });
+
+    return {
+      ...workingMemory,
+      _nowS: nowS,
+      _snap: snap,
+    };
+  },
+
+  // On-demand visual escalation: stays null on normal ticks (0ms / $0).
+  async visual(obs) {
+    const nowS = Number(obs._nowS ?? 0);
+    const check = ctx.gameUse.shouldEscalateVisual(memory, {
+      nowS,
+      lastVisualAtS,
+      minCooldownS: 2,
+    });
+    if (!check.escalate) return null;
+    const frame = await ctx.gameUse.captureSmallFrame({
+      width: 384,
+      height: 216,
+      jpegQuality: 60,
+      reason: check.reason,
+    });
+    if (frame) lastVisualAtS = nowS;
+    return frame;
+  },
+
+  progress(obs) {
+    const snap = obs._snap ?? {};
+    return { stage: snap.stage ?? 0, hasKey: Boolean(snap.hasKey), exitDist: Math.round(Number(snap.exitDist ?? 99)) };
+  },
+
+  options(obs) {
+    const snap = obs._snap ?? {};
+    const mask = snap.actionMask ?? {};
+    const nowS = Number(obs._nowS ?? 0);
+    const opts = [];
+
+    // When modal UI / non-Gameplay ActionMap is active, mask out gameplay moves.
+    if (mask.modalUiOpen || (mask.actionMap && String(mask.actionMap).toLowerCase() !== "gameplay")) {
+      opts.push({
+        name: "confirm_ui",
+        description: "Confirm the active UI dialog",
+        facts: { ui: true },
+        run: async (surface) => {
+          const ok = isActionOk(await surface.act("ui_confirm", {}));
+          memory.recordActionOutcome("ui_confirm", ok, nowS);
+          return ok;
+        },
+      });
+      opts.push({
+        name: "close_ui",
+        description: "Dismiss or cancel the active UI dialog",
+        facts: { ui: true },
+        run: async (surface) => {
+          const ok = isActionOk(await surface.act("ui_cancel", {}));
+          memory.recordActionOutcome("ui_cancel", ok, nowS);
+          return ok;
+        },
+      });
+      return opts;
+    }
+
+    if (typeof snap.hpPct === "number" && snap.hpPct < 50 && snap.hasMedkit) {
+      opts.push({
+        name: "use_medkit",
+        description: "Use a medkit from inventory to recover health",
+        facts: { heal: true, hpPct: snap.hpPct },
+        run: async (surface) => {
+          const ok = isActionOk(await surface.act("use_item", { type: "Medkit" }));
+          memory.recordActionOutcome("use_medkit", ok, nowS);
+          return ok;
+        },
+      });
+    }
+
+    if (mask.canInteract && mask.focusedEntityId && !memory.isCoolingDown(`interact:${mask.focusedEntityId}`, nowS)) {
+      const targetId = String(mask.focusedEntityId);
+      opts.push({
+        name: "interact_focused",
+        description: `Interact with focused entity ${targetId}`,
+        facts: { targetId, focused: true },
+        run: async (surface) => {
+          const ok = isActionOk(await surface.act("interact", { targetId }));
+          memory.recordActionOutcome(`interact:${targetId}`, ok, nowS);
+          return ok;
+        },
+      });
+    }
+
+    if (mask.canMove !== false) {
+      opts.push({
+        name: "advance_goal",
+        description: "Move toward the current goal waypoint",
+        facts: { exitDist: snap.exitDist ?? 99 },
+        run: async (surface) => {
+          const ok = isActionOk(await surface.act("move_goal", {}));
+          memory.recordActionOutcome("advance_goal", ok, nowS);
+          return ok;
+        },
+      });
+    }
+
+    return opts;
+  },
+
+  status(obs) {
+    const snap = obs._snap ?? {};
+    if (snap.extracted) return { state: "done", note: "reached exit", evidence: { stage: snap.stage ?? 0 } };
+    if (typeof snap.hpPct === "number" && snap.hpPct <= 0) return { state: "failed", note: "player defeated" };
+    return { state: "running" };
+  },
+};

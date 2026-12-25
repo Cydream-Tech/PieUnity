@@ -41,6 +41,8 @@ namespace Pie
         [SerializeField] private string defaultFileToolRootRuntime = "persistent";
         [Tooltip("Regenerate PuerTS xIl2cpp static bindings in the editor when they are stale or missing (default on).")]
         [SerializeField] private bool autoGeneratePuerTSBindings = true;
+        [Tooltip("Enforce PuerTS xIl2cpp binding freshness and define checks before IL2CPP player builds (default on). Disable only when the host project manages its own PuerTS generation/build pipeline; PIE_PUERTS_GEN_STRICT=1 (or true) always overrides this setting.")]
+        [SerializeField] private bool enforcePuerTSBuildGate = true;
 
         public IReadOnlyList<string> ExtensionSearchPaths => extensionSearchPaths;
         public IReadOnlyList<string> SkillSearchPaths => skillSearchPaths;
@@ -48,6 +50,7 @@ namespace Pie
         public string DefaultFileToolRootEditor => defaultFileToolRootEditor;
         public string DefaultFileToolRootRuntime => defaultFileToolRootRuntime;
         public bool AutoGeneratePuerTSBindings => autoGeneratePuerTSBindings;
+        public bool EnforcePuerTSBuildGate => enforcePuerTSBuildGate;
     }
 }
 
@@ -2460,7 +2463,7 @@ namespace Pie
     // Merged from Runtime/UnityCapabilities/PieUnityCapabilitiesConstants.cs
     public static class PieUnityCapabilitiesConstants
     {
-        public const string Version = "0.1.72";
+        public const string Version = "0.1.73";
         public const int DefaultPort = 8091;
         public const int MaxPort = 8100;
         public const int RegistryTtlSeconds = 120;

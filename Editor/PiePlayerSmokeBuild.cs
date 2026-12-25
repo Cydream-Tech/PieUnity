@@ -14,15 +14,17 @@ namespace Pie.Editor
     /// HTTP behavior are honest):
     ///
     ///   Unity -batchmode -projectPath &lt;yourProject&gt; -buildTarget StandaloneOSX \
-    ///     -executeMethod Pie.Editor.PiePlayerSmokeBuild.PrepareSmokeBindingsBatch -quit
+    ///     -executeMethod Pie.Editor.PiePlayerSmokeBuild.PrepareSmokeBindingsBatch \
+    ///     -pieSmokeBackend IL2CPP -quit
     ///   Unity -batchmode -projectPath &lt;yourProject&gt; -buildTarget StandaloneOSX \
     ///     -executeMethod Pie.Editor.PiePlayerSmokeBuild.BuildSmokePlayer \
-    ///     -pieSmokeOutput /abs/path/PieSmoke.app -quit
+    ///     -pieSmokeBackend IL2CPP -pieSmokeOutput /abs/path/PieSmoke.app -quit
     ///
     /// The scene is intentionally tiny (camera + PieRunner + PiePlayerSmoke)
     /// so the build is fast and any failure is attributable to the Pie
-    /// runtime, not to game content. The build uses the project's CURRENT
-    /// scripting backend — switch to IL2CPP first if that is what you ship.
+    /// runtime, not to game content. Pass -pieSmokeBackend IL2CPP (or Mono) to
+    /// both PrepareSmokeBindingsBatch and BuildSmokePlayer when overriding the
+    /// project's saved scripting backend so the binding fingerprint matches.
     ///
     /// After launching the app, verify it with:
     ///   node products/pie-unity/scripts/unity-player-smoke.mjs --instance &lt;id&gt;
@@ -33,32 +35,159 @@ namespace Pie.Editor
         private const string ScenePath = SmokeDir + "/PiePlayerSmoke.unity";
         private const string SettingsPath = SmokeDir + "/PieSettings.asset";
 
+        private struct SmokePlayerSettingsState
+        {
+            public string PreviousProductName;
+            public bool PreviousRunInBackground;
+            public NamedBuildTarget Target;
+            public ScriptingImplementation PreviousBackend;
+            public bool BackendOverridden;
+            public bool Applied;
+        }
+
+        internal static void ParseCommandLineArgs(string[] args, out string output, out ScriptingImplementation? requestedBackend)
+        {
+            output = null;
+            requestedBackend = null;
+            if (args == null) return;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] == "-pieSmokeOutput")
+                {
+                    if (i + 1 >= args.Length
+                        || string.IsNullOrWhiteSpace(args[i + 1])
+                        || args[i + 1].StartsWith("-", StringComparison.Ordinal))
+                        throw new ArgumentException("Missing or invalid value for -pieSmokeOutput.");
+                    output = args[++i];
+                }
+                else if (args[i] == "-pieSmokeBackend")
+                {
+                    if (i + 1 >= args.Length
+                        || string.IsNullOrWhiteSpace(args[i + 1])
+                        || args[i + 1].StartsWith("-", StringComparison.Ordinal))
+                        throw new ArgumentException("Missing or invalid value for -pieSmokeBackend (expected IL2CPP or Mono).");
+                    requestedBackend = ParseScriptingBackend(args[++i]);
+                }
+            }
+        }
+
+        internal static ScriptingImplementation ParseScriptingBackend(string requestedBackend)
+        {
+            if (string.Equals(requestedBackend, "IL2CPP", StringComparison.OrdinalIgnoreCase))
+                return ScriptingImplementation.IL2CPP;
+            if (string.Equals(requestedBackend, "Mono", StringComparison.OrdinalIgnoreCase))
+                return ScriptingImplementation.Mono2x;
+            throw new ArgumentException("Unsupported -pieSmokeBackend value: '" + requestedBackend + "' (expected IL2CPP or Mono).");
+        }
+
+        private static SmokePlayerSettingsState CaptureSmokePlayerSettingsState()
+        {
+            var target = NamedBuildTarget.FromBuildTargetGroup(
+                BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget));
+            return new SmokePlayerSettingsState
+            {
+                PreviousProductName = PlayerSettings.productName,
+                PreviousRunInBackground = PlayerSettings.runInBackground,
+                Target = target,
+                PreviousBackend = PlayerSettings.GetScriptingBackend(target),
+                BackendOverridden = false,
+                Applied = false,
+            };
+        }
+
+        private static void ApplySmokePlayerSettings(ref SmokePlayerSettingsState state, ScriptingImplementation? requestedBackend)
+        {
+            PlayerSettings.productName = "PieSmoke";
+            PlayerSettings.runInBackground = true;
+            if (requestedBackend.HasValue && requestedBackend.Value != state.PreviousBackend)
+            {
+                PlayerSettings.SetScriptingBackend(state.Target, requestedBackend.Value);
+                state.BackendOverridden = true;
+            }
+            state.Applied = true;
+            AssetDatabase.SaveAssets();
+        }
+
+        private static void RestoreSmokePlayerSettings(SmokePlayerSettingsState state)
+        {
+            if (!state.Applied) return;
+            PlayerSettings.productName = state.PreviousProductName;
+            PlayerSettings.runInBackground = state.PreviousRunInBackground;
+            if (state.BackendOverridden)
+                PlayerSettings.SetScriptingBackend(state.Target, state.PreviousBackend);
+            AssetDatabase.SaveAssets();
+        }
+
+        private static bool IsEditorBusyForBindingPrep()
+        {
+            return EditorApplication.isCompiling
+                || EditorApplication.isUpdating
+                || EditorApplication.isPlayingOrWillChangePlaymode;
+        }
+
         /// <summary>
-        /// Explicit generation under the SAME identity used by BuildSmokePlayer.
+        /// Explicit generation under the SAME identity, runInBackground, and
+        /// scripting backend used by BuildSmokePlayer.
         /// Do not call GenerateAllBatch here: its Exit would bypass restoration.
         /// Exit 2 requires a fresh Unity process to compile and repeat preparation.
+        /// For non-IL2CPP backends (e.g. -pieSmokeBackend Mono), exits 0 as a no-op.
         /// After smoke verification, GenerateAllBatch restores host-fresh bindings.
         /// </summary>
         public static void PrepareSmokeBindingsBatch()
         {
-            var previousProductName = PlayerSettings.productName;
+            var exitCode = PrepareSmokeBindingsCore(Environment.GetCommandLineArgs());
+            EditorApplication.Exit(exitCode);
+        }
+
+        internal static int PrepareSmokeBindingsCore(string[] args)
+        {
+            ScriptingImplementation? requestedBackend;
+            try
+            {
+                ParseCommandLineArgs(args, out _, out requestedBackend);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError("PIE-SMOKE-GEN-FAIL " + ex);
+                return 1;
+            }
+
+            var settingsState = CaptureSmokePlayerSettingsState();
             var exitCode = 1;
             try
             {
-                PlayerSettings.productName = "PieSmoke";
-                AssetDatabase.SaveAssets();
-                if (!EditorApplication.isCompiling && PiePuerTSBindingGenerator.IsStale())
-                    PiePuerTSBindingGenerator.GenerateAll();
-                if (EditorApplication.isCompiling || PiePuerTSBindingGenerator.IsStale())
+                ApplySmokePlayerSettings(ref settingsState, requestedBackend);
+                if (PlayerSettings.GetScriptingBackend(settingsState.Target) != ScriptingImplementation.IL2CPP)
+                {
+                    exitCode = 0;
+                    Debug.Log("PIE-SMOKE-GEN-OK (non-IL2CPP backend does not require xIl2cpp bindings)");
+                }
+                else if (IsEditorBusyForBindingPrep())
                 {
                     exitCode = 2;
-                    Debug.LogWarning("PIE-SMOKE-GEN-NOT-READY: reopen Unity with the same -buildTarget, compile, and repeat PrepareSmokeBindingsBatch; do not build yet.");
+                    Debug.LogWarning("PIE-SMOKE-GEN-NOT-READY: Editor is busy (compiling, updating, or in Play mode); reopen Unity with the same -buildTarget and -pieSmokeBackend and repeat PrepareSmokeBindingsBatch.");
                 }
                 else
                 {
-                    exitCode = 0;
-                    Debug.Log("PIE-SMOKE-GEN-OK");
+                    PiePuerTSBindingGenerator.EnsureSupportedPolicy();
+                    if (PiePuerTSBindingGenerator.IsStale())
+                        PiePuerTSBindingGenerator.GenerateAll();
+                    if (IsEditorBusyForBindingPrep() || PiePuerTSBindingGenerator.IsStale())
+                    {
+                        exitCode = 2;
+                        Debug.LogWarning("PIE-SMOKE-GEN-NOT-READY: reopen Unity with the same -buildTarget and -pieSmokeBackend, compile, and repeat PrepareSmokeBindingsBatch; do not build yet.");
+                    }
+                    else
+                    {
+                        exitCode = 0;
+                        Debug.Log("PIE-SMOKE-GEN-OK");
+                    }
                 }
+            }
+            catch (Exception ex) when (string.Equals(ex.GetType().Name, "PreparationNotReadyException", StringComparison.Ordinal))
+            {
+                exitCode = 2;
+                Debug.LogWarning("PIE-SMOKE-GEN-NOT-READY: " + ex.Message);
             }
             catch (Exception ex)
             {
@@ -66,21 +195,23 @@ namespace Pie.Editor
             }
             finally
             {
-                PlayerSettings.productName = previousProductName;
-                AssetDatabase.SaveAssets();
+                RestoreSmokePlayerSettings(settingsState);
             }
-            EditorApplication.Exit(exitCode);
+            return exitCode;
         }
 
-        public static void BuildSmokePlayer()
+        internal static int BuildSmokePlayerCore(string[] args)
         {
-            string output = null;
-            string requestedBackend = null;
-            var args = Environment.GetCommandLineArgs();
-            for (int i = 0; i < args.Length - 1; i++)
+            string output;
+            ScriptingImplementation? requestedBackend;
+            try
             {
-                if (args[i] == "-pieSmokeOutput") output = args[i + 1];
-                else if (args[i] == "-pieSmokeBackend") requestedBackend = args[i + 1];
+                ParseCommandLineArgs(args, out output, out requestedBackend);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError("[PiePlayerSmoke] BUILD FAILED: " + ex);
+                return 1;
             }
             if (string.IsNullOrEmpty(output))
             {
@@ -96,45 +227,21 @@ namespace Pie.Editor
             if (Directory.Exists(output) || File.Exists(output))
             {
                 Debug.LogError("[PiePlayerSmoke] build output already exists: " + output);
-                EditorApplication.Exit(2);
-                return;
+                return 2;
             }
 
             // Give the smoke player its own product identity: sharing the
             // host project's productName would collide RPC instance ids and
             // persistentDataPath with the real game player. Restored in
             // finally: a throwing build must not rename the host project.
-            var previousProductName = PlayerSettings.productName;
-            var target = NamedBuildTarget.FromBuildTargetGroup(BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget));
-            var previousBackend = PlayerSettings.GetScriptingBackend(target);
-            var previousRunInBackground = PlayerSettings.runInBackground;
-            var backendOverridden = false;
+            var settingsState = CaptureSmokePlayerSettingsState();
             var buildFailed = false;
             try
             {
-                PlayerSettings.productName = "PieSmoke";
-                PlayerSettings.runInBackground = true;
-                if (!string.IsNullOrWhiteSpace(requestedBackend))
-                {
-                    if (string.Equals(requestedBackend, "IL2CPP", StringComparison.OrdinalIgnoreCase))
-                    {
-                        PlayerSettings.SetScriptingBackend(target, ScriptingImplementation.IL2CPP);
-                        backendOverridden = true;
-                    }
-                    else if (string.Equals(requestedBackend, "Mono", StringComparison.OrdinalIgnoreCase))
-                    {
-                        PlayerSettings.SetScriptingBackend(target, ScriptingImplementation.Mono2x);
-                        backendOverridden = true;
-                    }
-                    else
-                    {
-                        throw new ArgumentException("Unsupported -pieSmokeBackend value: '" + requestedBackend + "' (expected IL2CPP or Mono).");
-                    }
-                }
-                AssetDatabase.SaveAssets();
-                if (PlayerSettings.GetScriptingBackend(target) == ScriptingImplementation.IL2CPP
+                ApplySmokePlayerSettings(ref settingsState, requestedBackend);
+                if (PlayerSettings.GetScriptingBackend(settingsState.Target) == ScriptingImplementation.IL2CPP
                     && PiePuerTSBindingGenerator.IsStrict() && PiePuerTSBindingGenerator.IsStale())
-                    throw new InvalidOperationException("Smoke bindings are stale or missing. Run Pie.Editor.PiePlayerSmokeBuild.PrepareSmokeBindingsBatch with the same -buildTarget until exit 0, then build in a separate Unity process. Host-identity bindings are not smoke-identity bindings.");
+                    throw new InvalidOperationException("Smoke bindings are stale or missing. Run Pie.Editor.PiePlayerSmokeBuild.PrepareSmokeBindingsBatch with the same -buildTarget and -pieSmokeBackend until exit 0, then build in a separate Unity process. Host-identity bindings are not smoke-identity bindings.");
                 var settings = EnsureSettingsAsset();
                 var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
 
@@ -188,15 +295,17 @@ namespace Pie.Editor
             }
             finally
             {
-                PlayerSettings.productName = previousProductName;
-                PlayerSettings.runInBackground = previousRunInBackground;
-                if (backendOverridden)
-                    PlayerSettings.SetScriptingBackend(target, previousBackend);
-                AssetDatabase.SaveAssets();
+                RestoreSmokePlayerSettings(settingsState);
             }
-            // Exit terminates the Editor immediately; doing this inside the try
-            // bypasses finally and leaves the host project renamed after failure.
-            if (buildFailed) EditorApplication.Exit(1);
+            return buildFailed ? 1 : 0;
+        }
+
+        public static void BuildSmokePlayer()
+        {
+            var exitCode = BuildSmokePlayerCore(Environment.GetCommandLineArgs());
+            // Exit terminates the Editor immediately; doing this after BuildSmokePlayerCore
+            // guarantees finally restores the host project identity before exiting.
+            if (exitCode != 0) EditorApplication.Exit(exitCode);
         }
 
         /// <summary>

@@ -1,0 +1,16 @@
+// Hybrid GameUse v2 scripted policy (pass as policySource alongside decisionApi):
+// - Handles clear, high-confidence branches at 0ms / $0.
+// - Returns null on ambiguous or modal-UI states so createHybridDecider
+//   escalates ONLY those ticks to decisionApi / visualDecisionApi.
+(request) => {
+  // Always let the remote/vision decider judge modal UI or visual blind spots.
+  if (request.visual) return null;
+  const self = request.situation?.self;
+  if (self && typeof self === "object" && self.hpPct !== undefined && self.hpPct < 50 && request.options.use_medkit) {
+    return "use_medkit";
+  }
+  const names = Object.keys(request.options);
+  if (names.length === 1) return names[0];
+  // Ambiguous multi-option branch: escalate this tick to decisionApi.
+  return null;
+}

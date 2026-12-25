@@ -1,0 +1,14 @@
+// Pass this function expression as policySource (or fallbackPolicySource for
+// a Jev run) when using the Three Sparks sample. It is intentionally owned by
+// the sample rather than recognized by PieUnity's generic default policy.
+(request) => {
+  let best = null, bestScore = -Infinity;
+  for (const [name, option] of Object.entries(request.options)) {
+    let value = 0;
+    if (option.facts.collects_spark === true) value += 4;
+    if (option.facts.toward_closest_spark === true) value += 2;
+    if (typeof option.facts.steps_to_goal === "number") value -= option.facts.steps_to_goal / 100;
+    if (value > bestScore) { bestScore = value; best = name; }
+  }
+  return best || Object.keys(request.options)[0];
+}

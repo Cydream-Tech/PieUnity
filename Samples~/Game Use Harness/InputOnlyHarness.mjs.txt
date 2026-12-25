@@ -1,0 +1,64 @@
+/**
+ * The pinned input-only harness for the G4 player gate: every option acts
+ * through CS.Pie.GameUse.PieInputHands.Press (synthesized Input System
+ * events) and confirms its move by re-reading the snapshot, so a win proves
+ * QueueStateEvent survived IL2CPP stripping. Used by
+ * scripts/verify-pie-unity-game-use-player.mjs via game_use_run.
+ */
+const SPARKS = [[0, 2], [2, 0], [4, 4]];
+const WALLS = [[2, 2], [3, 2]];
+const KEYS = { north: "W", south: "S", east: "D", west: "A" };
+let visitedSparks = new Set();
+const harness = {
+  goal: "Collect all three sparks through the keyboard, avoiding the coral blocks",
+  tempo: 1,
+  stallSeconds: 12,
+  async observe(surface) {
+    const snap = await surface.read("snapshot");
+    const here = SPARKS.find(([x, z]) => x === snap.x && z === snap.z);
+    if (here) visitedSparks.add(here.join(","));
+    return { x: snap.x, z: snap.z, moves: snap.moves, score: snap.score, sparks_left: snap.visibleSparks, won: snap.won };
+  },
+  options(obs) {
+    const dirs = { north: [0, 1], south: [0, -1], east: [1, 0], west: [-1, 0] };
+    const remaining = SPARKS.filter((s) => !visitedSparks.has(s.join(",")));
+    const live = remaining.length ? remaining : SPARKS;
+    const dist = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]);
+    const out = [];
+    for (const [dir, [dx, dz]] of Object.entries(dirs)) {
+      const next = [obs.x + dx, obs.z + dz];
+      if (next[0] < 0 || next[0] > 4 || next[1] < 0 || next[1] > 4) continue;
+      if (WALLS.some(([x, z]) => x === next[0] && z === next[1])) continue;
+      const spark = remaining.some(([x, z]) => x === next[0] && z === next[1]);
+      const after = Math.min(...live.map((s) => dist(next, s)));
+      const best = Math.min(...live.map((s) => dist([obs.x, obs.z], s)));
+      out.push({
+        name: "move_" + dir,
+        description: "Press " + KEYS[dir] + " to step " + dir + " to (" + next[0] + ", " + next[1] + ")",
+        facts: { collects_spark: spark, toward_closest_spark: after < best, steps_to_goal: after },
+        run: async () => {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            await ctx.runtime.call("CS.Pie.GameUse.PieInputHands.Press", [KEYS[dir]]);
+            for (let i = 0; i < 30; i++) {
+              await ctx.waitFrames(1);
+              const snap = JSON.parse(await ctx.runtime.call("CS.PieCollectGame.Snapshot", []));
+              if (snap.moves > obs.moves) {
+                const here = SPARKS.find(([x, z]) => x === snap.x && z === snap.z);
+                if (here) visitedSparks.add(here.join(","));
+                return true;
+              }
+            }
+          }
+          return false;
+        },
+      });
+    }
+    return out;
+  },
+  status(obs) {
+    if (obs.won) return { state: "done", note: "all sparks collected through input only", evidence: { score: obs.score, moves: obs.moves } };
+    if (obs.moves > 60) return { state: "failed", note: "wandered too long" };
+    return { state: "running" };
+  },
+};
+export default harness;

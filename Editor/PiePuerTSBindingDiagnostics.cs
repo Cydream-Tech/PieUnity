@@ -69,6 +69,8 @@ namespace Pie.Editor
             public bool updating;
             public bool playing;
             public bool strict;
+            public bool autoGenerateEnabled;
+            public bool buildGateEnabled;
             public string activeTarget;
             public string selectedGroup;
             public string outputDirectory = "not-evaluated";
@@ -150,11 +152,13 @@ namespace Pie.Editor
 
         internal static FreshnessStatus GetFreshnessStatus()
         {
+            TryReadPolicyFlags(out var autoGenerateEnabled, out var buildGateEnabled);
             var status = new FreshnessStatus {
                 compilationRequired = _requiresCompilation,
                 compilationCause = _requiresCompilation ? _compilationCause : "none",
                 compiling = EditorApplication.isCompiling, updating = EditorApplication.isUpdating,
                 playing = EditorApplication.isPlayingOrWillChangePlaymode, strict = IsStrict(),
+                autoGenerateEnabled = autoGenerateEnabled, buildGateEnabled = buildGateEnabled,
                 activeTarget = EditorUserBuildSettings.activeBuildTarget.ToString(),
                 selectedGroup = EditorUserBuildSettings.selectedBuildTargetGroup.ToString(),
             };
